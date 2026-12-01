@@ -16,7 +16,49 @@ static constexpr int16_t kMinW   = 110;
 static constexpr int16_t kMinH   = 70;
 static constexpr int16_t kResize = 14;
 
-static void actExit(WindowManager& wm, void*) { wm.shouldExit = true; }
+static bool confirmAction(WindowManager& wm, const char* what) {
+  const LakatosApi* os = wm.os;
+  if (!os) return true;
+  wm.repaintAll();
+
+  os->tft_fill_round_rect(44, 68, 232, 102, 8, 0x18E3);
+  os->tft_draw_round_rect(44, 68, 232, 102, 8, LAKATOS_YELLOW);
+  os->tft_set_text_datum(LAKATOS_MC_DATUM);
+  os->tft_set_text_color(LAKATOS_CYAN, 0x18E3);
+  os->tft_draw_string(what, 160, 86, 2);
+  os->tft_set_text_color(LAKATOS_WHITE, 0x18E3);
+  os->tft_draw_string("Are you sure?", 160, 108, 2);
+
+  // [Cancel] (x=58..148, y=130..158) & [OKAY] (x=172..262, y=130..158)
+  os->tft_fill_round_rect(58, 130, 90, 28, 5, 0x2945);
+  os->tft_draw_round_rect(58, 130, 90, 28, 5, LAKATOS_WHITE);
+  os->tft_set_text_color(LAKATOS_WHITE, 0x2945);
+  os->tft_draw_string("Cancel", 103, 144, 2);
+
+  os->tft_fill_round_rect(172, 130, 90, 28, 5, LAKATOS_MAROON);
+  os->tft_draw_round_rect(172, 130, 90, 28, 5, LAKATOS_YELLOW);
+  os->tft_set_text_color(LAKATOS_WHITE, LAKATOS_MAROON);
+  os->tft_draw_string("OKAY", 217, 144, 2);
+
+  while (os->read_touch().touched) os->delay_ms(12);
+  bool ok = false;
+  for (;;) {
+    LakatosTouchSample ts = os->read_touch();
+    if (ts.touched && ts.y >= 126 && ts.y <= 162) {
+      if (ts.x >= 54 && ts.x <= 152) { ok = false; break; }
+      if (ts.x >= 168 && ts.x <= 266) { ok = true; break; }
+    }
+    os->delay_ms(15);
+  }
+  while (os->read_touch().touched) os->delay_ms(12);
+  wm.prevTouchDown = false;
+  wm.needsRedraw = true;
+  return ok;
+}
+
+static void actExit(WindowManager& wm, void*) {
+  if (confirmAction(wm, "Exit")) wm.shouldExit = true;
+}
 static void actWorkspace(WindowManager& wm, void*) { openWorkspaceWindow(wm); }
 static void actBrowser(WindowManager& wm, void*) { openBrowserWindow(wm); }
 static void actFindClass(WindowManager& wm, void*) { openBrowserForClass(wm, nullptr); }
@@ -26,6 +68,7 @@ static void actToggleMax(WindowManager& wm, void*) {
   wm.needsRedraw = true;
 }
 static void actReloadPrelude(WindowManager& wm, void*) {
+  if (!confirmAction(wm, "Reload Prelude")) return;
   TtStr err;
   if (wm.vm.loadPreludeFromVfs(&err)) {
     wm.showBanner("Prelude reloaded");
@@ -35,6 +78,7 @@ static void actReloadPrelude(WindowManager& wm, void*) {
   }
 }
 static void actWipeDefaultLog(WindowManager& wm, void*) {
+  if (!confirmAction(wm, "Wipe default.log")) return;
   if (wm.vm.worldPath[0] && wm.vm.deleteVfsFile(wm.vm.worldPath)) {
     wm.showBanner("Wiped default.log");
   } else {
