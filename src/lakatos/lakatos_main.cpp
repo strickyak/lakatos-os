@@ -970,8 +970,10 @@ static void computeHomeFlowLayout(int count, uint8_t& outFont, uint8_t& outTextS
     outBoxes[i].y = (int16_t)py;
 
     int padX = chosenSpaceW / 2;
+    if (padX > 16) padX = 16;
     int padY = (lineStep - chosenFontH) / 2;
     if (padY < 1) padY = 1;
+    if (padY > 16) padY = 16;
     outBoxes[i].hitX = (int16_t)(outBoxes[i].x - padX);
     outBoxes[i].hitY = (int16_t)(py - padY);
     outBoxes[i].hitW = (int16_t)(outBoxes[i].w + padX * 2);

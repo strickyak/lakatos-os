@@ -272,6 +272,10 @@ static void api_prefetch_cancel(void) {
   lakatosPrefetchCancel();
 }
 
+static void api_set_corner_exit_enabled(bool enabled) {
+  lakatosSetCornerExitEnabled(enabled);
+}
+
 static int api_run_subapp(const char* name_or_path, const char* arg);
 
 static int api_prompt_keyboard(const char* title, char* buf, size_t max_len, bool allow_ctrl_c) {
@@ -946,6 +950,7 @@ static const LakatosApi gLakatosApi = {
     .prefetch_status      = api_prefetch_status,
     .prefetch_cancel      = api_prefetch_cancel,
     .run_subapp           = api_run_subapp,
+    .set_corner_exit_enabled = api_set_corner_exit_enabled,
 };
 
 // ---------------------------------------------------------------------------

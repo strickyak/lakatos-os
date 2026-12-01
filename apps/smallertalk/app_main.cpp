@@ -1,8 +1,43 @@
 #include "lakatos_api.h"
-#include "st_ui.h"
-#include "st_vm.h"
 #include <stdio.h>
 #include <string.h>
+
+#if defined(USE_TERSETALK) && USE_TERSETALK
+
+extern "C" void app_main(const LakatosApi* os) {
+  if (!os) return;
+  os->tft_fill_screen(LAKATOS_BLACK);
+  lakatos_draw_exit_wedge(os);
+  os->tft_fill_round_rect(24, 72, 272, 96, 10, 0x2124);
+  os->tft_draw_round_rect(24, 72, 272, 96, 10, LAKATOS_YELLOW);
+  os->tft_set_text_datum(LAKATOS_MC_DATUM);
+  os->tft_set_text_color(LAKATOS_YELLOW, 0x2124);
+  os->tft_draw_string("SmallerTalk disabled;", 160, 104, 2);
+  os->tft_set_text_color(LAKATOS_CYAN, 0x2124);
+  os->tft_draw_string("try TerseTalk", 160, 130, 2);
+  os->tft_set_text_color(LAKATOS_LIGHTGREY, LAKATOS_BLACK);
+  os->tft_draw_string("Tap anywhere to return", 160, 194, 2);
+  os->tft_set_text_datum(LAKATOS_TL_DATUM);
+
+  // Wait for touch release then a tap (or serial q/^C)
+  while (os->read_touch().touched) os->delay_ms(15);
+  for (;;) {
+    while (os->serial_available() > 0) {
+      int ch = os->serial_read();
+      if (ch == 'q' || ch == 3) os->exit(0);
+    }
+    if (os->read_touch().touched) {
+      while (os->read_touch().touched) os->delay_ms(15);
+      os->exit(0);
+    }
+    os->delay_ms(20);
+  }
+}
+
+#else
+
+#include "st_ui.h"
+#include "st_vm.h"
 
 static VMState     gVm;
 static StUiManager gUi;
@@ -44,3 +79,5 @@ extern "C" void app_main(const LakatosApi* os) {
   stMemDestroy(&gVm);
   os->exit(0);
 }
+
+#endif

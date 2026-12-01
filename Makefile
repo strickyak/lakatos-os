@@ -3,6 +3,7 @@ PYTHON ?= python3
 LAKAT ?= ./build/lakat
 SECRETS ?= /etc/lakatos/secrets
 REQ ?= $(shell date +%s)
+USE_TERSETALK ?= 1
 
 MKLITTLEFS ?= $(HOME)/.platformio/packages/tool-mklittlefs/mklittlefs
 BOOT_APP0 ?= $(HOME)/.platformio/packages/framework-arduinoespressif32/tools/partitions/boot_app0.bin
@@ -33,17 +34,21 @@ all:
 push: lakatos
 	$(LAKAT) push build/apps/*.lapp build/apps/native.bin /sd/apps/
 	$(LAKAT) push build/subapps/*.sapp /sd/subapps/
+	$(LAKAT) push apps/tersetalk/prelude.tt /sd/tersetalk/
 
 push-to-net: build-lakatos
 	$(LAKAT) push build/apps/lakatos.krn /net/apps/
 	$(LAKAT) push build/apps/native.bin /net/apps/
 	$(LAKAT) push build/apps/*.lapp /net/apps/
 	$(LAKAT) push build/subapps/*.sapp /net/subapps/
+	$(LAKAT) push apps/tersetalk/prelude.tt /net/tersetalk/
 push-scp-to-net: build-lakatos
 	scp build/apps/lakatos.krn root@pizga.net:/home/highway/superhighway/fs/apps/
 	scp build/apps/native.bin  root@pizga.net:/home/highway/superhighway/fs/apps/
 	scp build/apps/*.lapp  root@pizga.net:/home/highway/superhighway/fs/apps/
 	scp build/subapps/*.sapp  root@pizga.net:/home/highway/superhighway/fs/subapps/
+	ssh root@pizga.net 'mkdir -p /home/highway/superhighway/fs/tersetalk'
+	scp apps/tersetalk/prelude.tt root@pizga.net:/home/highway/superhighway/fs/tersetalk/
 	ssh root@pizga.net 'chown -R highway /home/highway/superhighway/fs/'
 
 lakat:
@@ -74,6 +79,7 @@ apps: lakat
 	$(LAKAT) compile -req $(REQ) -title "Radio" -o build/apps/radio.lapp apps/radio/radio.lgolf
 	$(LAKAT) compile -req $(REQ) -title "Ham SDR" -o build/apps/ham.lapp apps/ham/ham.lgolf
 	$(LAKAT) compile -req $(REQ) -title "SmallerTalk-80" -o build/apps/smallertalk.lapp apps/smallertalk/smallertalk.lgolf
+	$(LAKAT) compile -req $(REQ) -title "TerseTalk" -o build/apps/tersetalk.lapp apps/tersetalk/tersetalk.lgolf
 	$(LAKAT) compile -req $(REQ) -title "Wind Chimes" -o build/apps/wind.lapp apps/wind/wind.lgolf
 	$(LAKAT) compile -req $(REQ) -title "3D Dice Roller" -o build/apps/dice-3d.lapp apps/dice-3d/dice-3d.lgolf
 	$(LAKAT) compile -req $(REQ) -title "Croquet 3D World" -o build/apps/croquet.lapp apps/croquet/croquet.lgolf
@@ -102,13 +108,15 @@ apps: lakat
 	$(LAKAT) compile -req $(REQ) -title "Clear 10" -o build/subapps/clear10.sapp subapps/clear10/clear10.lgolf
 	$(LAKAT) compile -req $(REQ) -title "Clear 11" -o build/subapps/clear11.sapp subapps/clear11/clear11.lgolf
 	$(LAKAT) compile -req $(REQ) -title "Clear 12" -o build/subapps/clear12.sapp subapps/clear12/clear12.lgolf
-	$(PYTHON) tools/build_lapp.py --req $(REQ)
+	$(PYTHON) tools/build_lapp.py --req $(REQ) --tersetalk $(USE_TERSETALK)
 
 lakatos: apps
 	$(PYTHON) tools/gen_version.py
 	$(PIO) run -e updater
 	$(PIO) run -e lakatos -t upload
 	$(PYTHON) tools/pack_krn.py
+	$(LAKAT) push build/apps/tersetalk.lapp build/apps/native.bin /sd/apps/
+	$(LAKAT) push apps/tersetalk/prelude.tt /sd/tersetalk/
 
 build-lakatos: apps
 	$(PYTHON) tools/gen_version.py

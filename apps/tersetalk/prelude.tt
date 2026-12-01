@@ -1,0 +1,666 @@
+# TerseTalk for Lakatos — VFS Prelude (/net/tersetalk/prelude.tt)
+# Directive lines start at column 0; body lines are indented by 1 space.
+
+# --- Pen & Win convenience methods (moved from C++ to save Flash) ---
+meth NumCls pi
+ 3.14159265
+
+meth NumCls tau
+ 6.2831853
+
+meth NumCls e
+ 2.7182818
+
+meth Num sq
+ me * me
+
+meth Num sgn
+ IF(me < 0) THEN(-1) ELSE(IF(me > 0) THEN(1) ELSE(0))
+
+meth Num deg
+ me * 57.2957795
+
+meth Num rad
+ me * 0.0174532925
+
+meth Num min:
+ IF(me < a) THEN(me) ELSE(a)
+
+meth Num max:
+ IF(me > a) THEN(me) ELSE(a)
+
+meth Num clamp:to:
+ (me max: a) min: b
+
+meth Num lerp:t:
+ me + ((a - me) * b)
+
+meth Num to:
+ z = List new.
+ i = me int.
+ e = a int.
+ WHILE(i <= e) DO(z ap: i. i = i + 1).
+ z
+
+meth List x
+ me at: 0
+
+meth List y
+ me at: 1
+
+meth List z
+ me at: 2
+
+meth List w
+ me at: 3
+
+meth List head
+ me at: 0
+
+meth List first
+ me at: 0
+
+meth List last
+ me at: (me len - 1)
+
+meth List tail
+ me cut: 1 to: (me len)
+
+meth List rest
+ me cut: 1 to: (me len)
+
+meth List has:
+ r = 0.
+ FOR(x: me) DO(IF(x == a) THEN(r = 1)).
+ r
+
+meth List idx:
+ r = -1.
+ FOR(i: (me len) range) DO(IF(AND(r < 0; (me at: i) == a)) THEN(r = i)).
+ r
+
+meth List index:
+ me idx: a
+
+meth List count:
+ c = 0.
+ FOR(x: me) DO(IF(x == a) THEN(c = c + 1)).
+ c
+
+meth List copy
+ me cut: 0 to: (me len)
+
+meth List clone
+ me copy
+
+meth List reversed
+ n = me len.
+ z = List new.
+ FOR(i: n range) DO(z ap: (me at: (n - 1 - i))).
+ z
+
+meth List rev
+ r = me reversed.
+ me clear.
+ FOR(x: r) DO(me ap: x).
+ me
+
+meth List ext:
+ FOR(x: a) DO(me ap: x).
+ me
+
+meth List extend:
+ me ext: a
+
+meth List cat:
+ z = me copy.
+ z ext: a
+
+meth List join:
+ b = Buf new.
+ n = me len.
+ FOR(i: n range) DO(
+  IF(i > 0) THEN(b ap: a).
+  b ap: ((me at: i) str)).
+ b str
+
+meth List join
+ me join: ''
+
+meth List jam
+ me join: ' '
+
+meth List dot:
+ s = 0.
+ n = (me len) min: (a len).
+ FOR(i: n range) DO(s = s + ((me at: i) * (a at: i))).
+ s
+
+meth List abs
+ (me dot: me) sqrt
+
+meth List unit
+ m = me abs.
+ IF(m == 0) THEN(me copy) ELSE(me / m)
+
+meth Str head
+ me at: 0
+
+meth Str hd
+ me at: 0
+
+meth Str first
+ me at: 0
+
+meth Str last
+ me at: (me len - 1)
+
+meth Str tail
+ me cut: 1 to: (me len)
+
+meth Str tl
+ me tail
+
+meth Str rest
+ me tail
+
+meth Str head:
+ me cut: 0 to: a
+
+meth Str tail:
+ me cut: (me len - a) to: (me len)
+
+meth Str starts:
+ n = a len.
+ IF(me len < n) THEN(0) ELSE((me cut: 0 to: n) == a)
+
+meth Str ends:
+ n = a len.
+ IF(me len < n) THEN(0) ELSE((me cut: (me len - n) to: (me len)) == a)
+
+meth Str has:
+ (me idx: a) >= 0
+
+meth Str lines
+ me split: '\n'
+
+meth Str words
+ r = List new.
+ FOR(w: (me split: ' ')) DO(
+  t = w trim.
+  IF(t len > 0) THEN(r ap: t)).
+ r
+
+meth Str replace:with:
+ s = me.
+ nl = a len.
+ IF(nl == 0) THEN(s) ELSE(
+  out = Buf new.
+  pos = s idx: a.
+  WHILE(pos >= 0) DO(
+   out ap: (s cut: 0 to: pos).
+   out ap: b.
+   s = s cut: (pos + nl) to: (s len).
+   pos = s idx: a).
+  out ap: s.
+  out str)
+
+meth Dict get:or:
+ IF(me has: a) THEN(me at: a) ELSE(b)
+
+meth Dict update:
+ FOR(k: v: a) DO(me at: k put: v).
+ me
+
+meth Dict copy
+ d = Dict new.
+ d update: me
+
+meth Dict clone
+ me copy
+
+meth WinCls open:title:
+ me open: a title: b size: 260 @ 180
+
+meth WinCls prompt:init:then:
+ r = me prompt: a init: b.
+ IF(r) THEN(c value: r)
+
+meth Pen fontH
+ 8
+
+meth Pen fontW
+ 6
+
+meth Pen black
+ me color: 000
+
+meth Pen white
+ me color: 999
+
+meth Pen red
+ me color: 900
+
+meth Pen green
+ me color: 090
+
+meth Pen blue
+ me color: 009
+
+meth Pen yellow
+ me color: 990
+
+meth Pen cyan
+ me color: 099
+
+meth Pen magenta
+ me color: 909
+
+meth Pen orange
+ me color: 950
+
+meth Pen gray
+ me color: 555
+
+meth Pen hue:
+ me hsv: LIST(a; 1.0; 1.0)
+
+meth Pen rt:
+ me turn: a
+
+meth Pen lt:
+ me turn: (a neg)
+
+meth Pen bk:
+ me go: (a neg)
+
+meth Pen tri:p2:p3:
+ me line: a to: b $ line: b to: c $ line: c to: a
+
+meth Pen poly:
+ n = a len.
+ IF(n >= 2) THEN(
+  FOR(i: (n - 1) range) DO(me line: (a at: i) to: (a at: (i + 1))).
+  me line: (a at: (n - 1)) to: (a at: 0)).
+ me
+
+meth Pen axes
+ me gray $ wline: -1000 @ 0 to: 1000 @ 0 $ wline: 0 @ -1000 to: 0 @ 1000
+
+meth Pen plot:
+ w = me wid.
+ IF(w < 2) THEN(w = 2).
+ prev = nil.
+ FOR(i: w range) DO(
+  x = -6.28 + (12.56 * i / (w - 1)).
+  y = TRY(a value: x) CATCH(e: nil).
+  IF(y) THEN(
+   pt = x @ y.
+   IF(prev) THEN(me wline: prev to: pt) ELSE(me wdot: pt).
+   prev = pt)
+  ELSE(prev = nil)).
+ me
+
+meth Pen param:from:to:steps:
+ n = d max: 2.
+ prev = nil.
+ FOR(i: (n + 1) range) DO(
+  t = b + ((c - b) * i / n).
+  pt = TRY(a value: t) CATCH(e: nil).
+  IF(pt) THEN(
+   IF(prev) THEN(me wline: prev to: pt) ELSE(me wdot: pt).
+   prev = pt)
+  ELSE(prev = nil)).
+ me
+
+# TerseTalk-CYD Immutable Flash Prelude (/flash/prelude.tt)
+# Directive lines start at column 0; body lines are indented by 1 space.
+
+meth Obj flattenTo:
+ a ap: me. me
+
+meth Obj toJson
+ Json en: me
+
+meth Str deHex
+ Hex de: me
+
+meth Str fromJson
+ Json de: me
+
+meth Bytes hex
+ Hex en: me
+
+meth ListCls range:
+ a range
+
+meth ListCls pairs:
+ z = List new.
+ FOR(k, v: a) DO(z at: k put: v).
+ z
+
+meth List map:
+ FOR(x: me) MAP(a value: x)
+
+meth List filter:
+ FOR(x: me) IF(a value: x) MAP(x)
+
+meth List sel:
+ me filter: a
+
+meth List each:
+ FOR(x: me) DO(a value: x).
+ me
+
+meth List sum
+ s = 0.
+ FOR(x: me) DO(s = s + x).
+ s
+
+meth List min
+ IF(me len == 0) THEN(nil) ELSE(
+  m = me at: 0.
+  FOR(x: me) DO(IF(x < m) THEN(m = x)).
+  m)
+
+meth List max
+ IF(me len == 0) THEN(nil) ELSE(
+  m = me at: 0.
+  FOR(x: me) DO(IF(x > m) THEN(m = x)).
+  m)
+
+meth List any:
+ r = 0.
+ FOR(x: me) DO(IF(a value: x) THEN(r = 1)).
+ r
+
+meth List all:
+ r = 1.
+ FOR(x: me) DO(IF((a value: x) not) THEN(r = 0)).
+ r
+
+meth Usr nonMain
+ me
+
+# ===========================================================================
+# Windowed App & Generic Document Framework (`App`)
+#   - Current App = owning App of topmost window; populates NE Wedge Dropdown.
+#   - Generic File-Out / File-In to `/sd/docs/<name>.doc` (JSON + RLE Bmp).
+# ===========================================================================
+cls App Usr
+
+vars App
+ myWin docName
+
+meth AppCls open
+ app = me new init.
+ w = Win open: app title: (app docTitle).
+ app myWin: w $ onStart.
+ w
+
+meth AppCls fileIn:
+ p = a trim.
+ IF((p starts: '/') not) THEN(p = '/sd/docs/' + p).
+ IF((p ends: '.doc') not) THEN(p = p + '.doc').
+ env = (File read: p) fromJson.
+ cname = env at: 'cls'.
+ targetCls = Cls at: cname.
+ IF(targetCls is: nil) THEN(('Unknown App class: ' + cname) err).
+ app = targetCls new init.
+ app docName: (env at: 'doc').
+ w = Win open: app title: (app docTitle).
+ app myWin: w $ onStart.
+ app loadDocState: (env at: 'state').
+ w
+
+meth AppCls openDoc:
+ me fileIn: a
+
+meth App init
+ me
+
+meth App title
+ me cls name
+
+meth App docTitle
+ IF(docName) THEN((me title) + ': ' + docName) ELSE(me title)
+
+meth App onStart
+ me
+
+meth App onClose
+ me
+
+meth App onPaint:
+ a clear
+
+meth App onTouch:at:
+ me
+
+meth App onTick
+ me
+
+meth App appMenu
+ List new
+
+meth App dirty
+ IF(myWin) THEN(myWin dirty).
+ me
+
+# --- Generic Document Marshalling & `/sd/docs/*.doc` Persistence ---
+meth App canSaveDoc
+ 1
+
+meth App transientVars
+ 'mywin docname bpen prevpt dirtyfractal nxt'
+
+meth App onDocLoad
+ me dirty
+
+meth App docState
+ raw = me peekVars.
+ skip = (me transientVars low) words.
+ out = Dict new.
+ FOR(k: v: raw) DO(
+  IF((skip has: k) not) THEN(
+   IF(v isa: Bmp) THEN(out at: k put: (v pack)) ELSE(out at: k put: v))).
+ out
+
+meth App loadDocState:
+ IF(a isa: Dict) THEN(
+  clean = Dict new.
+  FOR(k: v: a) DO(
+   IF(AND(v isa: Dict; (v at: '__bmp') == 1)) THEN(
+    clean at: k put: (Bmp unpack: v))
+   ELSE(
+    clean at: k put: v)).
+  me pokeVars: clean).
+ me onDocLoad
+
+meth App cleanDocName:
+ s = a trim.
+ IF(s starts: '/sd/docs/') THEN(s = s cut: 9 to: (s len)).
+ IF(s ends: '.doc') THEN(s = s cut: 0 to: (s len - 4)).
+ s
+
+meth App fileOut:
+ nm = me cleanDocName: a.
+ IF(nm == '') THEN('Empty document name' err).
+ docName = nm.
+ path = '/sd/docs/' + nm + '.doc'.
+ env = DICT('cls', me cls name; 'doc', nm; 'state', me docState).
+ File write: path value: (Json en: env).
+ IF(myWin) THEN(myWin title: me docTitle).
+ Win banner: 'Saved ' + nm + '.doc'.
+ path
+
+meth App saveDoc
+ IF(docName) THEN(me fileOut: docName) ELSE(me saveDocPrompt)
+
+meth App saveDocPrompt
+ dflt = MAYBE(docName) NULL(me cls name low).
+ Win prompt: 'Save Doc (/sd/docs/*.doc):' init: dflt then: FN(nm:
+  IF(nm trim) THEN(me fileOut: nm))
+
+# ===========================================================================
+# 1. GraphApp: Interactive Function Plotter (`y = f(x)`)
+# ===========================================================================
+cls GraphApp App
+
+vars GraphApp
+ expr expr2 span
+
+meth GraphApp title
+ 'Graph Plotter'
+
+meth GraphApp init
+ expr = 'x sin + ((x * 3) sin / 3)'.
+ expr2 = '(x * 0.5) cos * 0.8'.
+ span = 6.28.
+ me
+
+meth GraphApp onPaint:
+ p = a.
+ ym = span * (p hei) / (p wid).
+ p clear: 001 $ world: (span neg) @ (ym neg) to: span @ ym $ axes.
+ IF(expr2) THEN(
+  fn2 = me eval: 'FN(x: ' + expr2 + ')'.
+  p color: 068 $ plot: fn2).
+ fn1 = me eval: 'FN(x: ' + expr + ')'.
+ p yellow plot: fn1.
+ p cyan text: 'y=' + expr at: 4 @ (p hei - 10)
+
+meth GraphApp onTouch:at:
+ IF(a == 'down') THEN(
+  me zoomIn)
+
+meth GraphApp editFn
+ Win prompt: 'Plot y = f(x)' init: expr then: FN(s:
+  expr = s.
+  me dirty)
+
+meth GraphApp presetFourier
+ expr = 'x sin + ((x * 3) sin / 3) + ((x * 5) sin / 5)'.
+ expr2 = 'x sgn'.
+ me dirty
+
+meth GraphApp presetSinc
+ expr = 'IF(x abs < 0.01) THEN(3.0) ELSE((x * 3) sin / x)'.
+ expr2 = nil.
+ span = 8.0.
+ me dirty
+
+meth GraphApp presetDamped
+ expr = '(x abs * -0.35) exp * ((x * 4) cos) * 2'.
+ expr2 = '(x abs * -0.35) exp * 2'.
+ span = 6.5.
+ me dirty
+
+meth GraphApp zoomIn
+ span = (span * 0.65) max: 0.25.
+ me dirty
+
+meth GraphApp zoomOut
+ span = (span * 1.5) min: 40.0.
+ me dirty
+
+meth GraphApp resetView
+ span = 6.28.
+ me dirty
+
+meth GraphApp appMenu
+ LIST(
+  'Edit f(x)...'   @ 'editFn';
+  'Fourier Square' @ 'presetFourier';
+  'Sinc sin(3x)/x' @ 'presetSinc';
+  'Damped Cosine'  @ 'presetDamped';
+  'Zoom In'        @ 'zoomIn';
+  'Zoom Out'       @ 'zoomOut';
+  'Reset View'     @ 'resetView'
+ )
+
+# ===========================================================================
+# 2. SpiroApp: Rainbow Hypotrochoid Spirograph Explorer
+# ===========================================================================
+cls SpiroApp App
+
+vars SpiroApp
+ rBig rSmall dOff phase spinning presetIdx
+
+meth SpiroApp title
+ 'Spirograph'
+
+meth SpiroApp init
+ rBig = 7.0.
+ rSmall = 3.0.
+ dOff = 4.5.
+ phase = 0.0.
+ spinning = 0.
+ presetIdx = 0.
+ me
+
+meth SpiroApp onDocLoad
+ IF(myWin) THEN(myWin every: (IF(spinning) THEN(75) ELSE(0))).
+ me dirty
+
+meth SpiroApp onPaint:
+ p = a.
+ p clear: 000.
+ cx = p wid * 0.5.
+ cy = p hei * 0.5.
+ rad = ((cx min: cy) - 8) / (rBig - rSmall + dOff).
+ steps = 210.
+ tmax = Num tau * 3.0.
+ diff = rBig - rSmall.
+ ratio = diff / rSmall.
+ px = 0. py = 0.
+ FOR(i: steps + 1) DO(
+  t = tmax * i / steps.
+  ang = t * ratio + phase.
+  wx = (diff * (t cos)) + (dOff * (ang cos)).
+  wy = (diff * (t sin)) - (dOff * (ang sin)).
+  sx = cx + (wx * rad).
+  sy = cy - (wy * rad).
+  IF(i > 0) THEN(
+   p hue: (i * 360 / steps) $ line: px @ py to: sx @ sy).
+  px = sx. py = sy).
+ p gray text: 'R=[rBig int] r=[rSmall int] d=[dOff fmt: 1]' at: 4 @ (p hei - (p fontH + 2))
+
+meth SpiroApp onTick
+ phase = phase + 0.14.
+ me
+
+meth SpiroApp onTouch:at:
+ IF(a == 'down') THEN(me nextPreset)
+
+meth SpiroApp nextPreset
+ presetIdx = (presetIdx + 1) % 4.
+ CASE(presetIdx) OF(
+  0, (rBig = 7.0. rSmall = 3.0. dOff = 4.5);
+  1, (rBig = 8.0. rSmall = 5.0. dOff = 6.0);
+  2, (rBig = 9.0. rSmall = 2.0. dOff = 3.5);
+  3, (rBig = 11.0. rSmall = 4.0. dOff = 5.2)).
+ me dirty
+
+meth SpiroApp toggleSpin
+ spinning = spinning not.
+ IF(myWin) THEN(myWin every: (IF(spinning) THEN(75) ELSE(0))).
+ me
+
+meth SpiroApp morePetals
+ rBig = rBig + 1.0.
+ me dirty
+
+meth SpiroApp fewerPetals
+ rBig = (rBig - 1.0) max: (rSmall + 1.0).
+ me dirty
+
+meth SpiroApp appMenu
+ LIST(
+  'Next Curve'   @ 'nextPreset';
+  'Spin / Pause' @ 'toggleSpin';
+  'More Petals'  @ 'morePetals';
+  'Fewer Petals' @ 'fewerPetals'
+ )
+
+# ===========================================================================

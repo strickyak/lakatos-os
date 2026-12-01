@@ -45,6 +45,7 @@ void midiplay_main(const LakatosApi* os);
 void radio_main(const LakatosApi* os);
 void ham_main(const LakatosApi* os);
 void smallertalk_main(const LakatosApi* os);
+void tersetalk_main(const LakatosApi* os);
 void ambient_main(const LakatosApi* os);
 
 int strcmp(const char* a, const char* b);
@@ -64,6 +65,8 @@ void app_main(const LakatosApi* os) {
     ham_main(os);
   } else if (strcmp(arg, "smallertalk") == 0) {
     smallertalk_main(os);
+  } else if (strcmp(arg, "tersetalk") == 0) {
+    tersetalk_main(os);
   } else if (strncmp(arg, "ambient", 7) == 0 && (arg[7] == '\0' || arg[7] == ' ')) {
     ambient_main(os);
   }
@@ -425,7 +428,15 @@ def main():
         default=int(os.environ.get("REQ", "0") or 0),
         help="Required minimum Lakatos kernel version timestamp (0 = any)",
     )
+    parser.add_argument(
+        "--tersetalk",
+        type=int,
+        choices=[0, 1],
+        default=int(os.environ.get("USE_TERSETALK", "1") or 1),
+        help="1 = build TerseTalk (stub SmallerTalk), 0 = build SmallerTalk (stub TerseTalk)",
+    )
     args = parser.parse_args()
+    use_tt = args.tersetalk
 
     esp32_libs_dir = os.path.expanduser(
         "~/.platformio/packages/framework-arduinoespressif32-esp32-libs"
@@ -436,18 +447,40 @@ def main():
     helix_lib = os.path.join(esp32_libs_dir, "lib", "libchmorgan__esp-libhelix-mp3.a")
 
     st_dir = os.path.join(REPO_DIR, "apps", "smallertalk")
-    st_srcs = [
-        os.path.join(st_dir, f)
-        for f in [
-            "st_memory.cpp",
-            "st_compiler.cpp",
-            "st_bootstrap.cpp",
-            "st_vm.cpp",
-            "touch_filter.cpp",
-            "st_ui.cpp",
-            "app_main.cpp",
+    if use_tt:
+        st_srcs = [os.path.join(st_dir, "app_main.cpp")]
+    else:
+        st_srcs = [
+            os.path.join(st_dir, f)
+            for f in [
+                "st_memory.cpp",
+                "st_compiler.cpp",
+                "st_bootstrap.cpp",
+                "st_vm.cpp",
+                "touch_filter.cpp",
+                "st_ui.cpp",
+                "app_main.cpp",
+            ]
         ]
-    ]
+
+    tt_dir = os.path.join(REPO_DIR, "apps", "tersetalk")
+    if use_tt:
+        tt_srcs = [
+            os.path.join(tt_dir, f)
+            for f in [
+                "tt_memory.cpp",
+                "tt_vm.cpp",
+                "tt_compiler.cpp",
+                "tt_prims.cpp",
+                "tt_world.cpp",
+                "tt_pen.cpp",
+                "tt_wm.cpp",
+                "tt_ide.cpp",
+                "app_main.cpp",
+            ]
+        ]
+    else:
+        tt_srcs = [os.path.join(tt_dir, "app_main.cpp")]
 
     heads = [
         ("piano", os.path.join(REPO_DIR, "apps", "piano", "piano.cpp"), []),
@@ -455,7 +488,8 @@ def main():
         ("midiplay", os.path.join(REPO_DIR, "apps", "midiplay", "midiplay.cpp"), []),
         ("radio", os.path.join(REPO_DIR, "apps", "radio", "radio.cpp"), [f"-I{helix_inc}"]),
         ("ham", os.path.join(REPO_DIR, "apps", "ham", "ham.cpp"), []),
-        ("smallertalk", st_srcs, [f"-I{st_dir}"]),
+        ("smallertalk", st_srcs, [f"-I{st_dir}", f"-DUSE_TERSETALK={use_tt}"]),
+        ("tersetalk", tt_srcs, [f"-I{tt_dir}", f"-DUSE_TERSETALK={use_tt}"]),
         ("ambient", os.path.join(REPO_DIR, "apps", "ambient", "ambient.cpp"), []),
     ]
     build_native_bin(heads, [helix_lib], req_kernel_sec=args.req)

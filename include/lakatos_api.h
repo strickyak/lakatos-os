@@ -265,6 +265,10 @@ typedef struct LakatosApi {
   int      (*prefetch_status)(uint32_t* out_bytes_got);
   void     (*prefetch_cancel)(void);
   int      (*run_subapp)(const char* name_or_path, const char* arg);
+
+  // --- Full-Screen / Corner Exit Control ---
+  // Disabling corner exit lets a native app take over the NW corner (resets to true on exit).
+  void     (*set_corner_exit_enabled)(bool enabled);
 } LakatosApi;
 
 typedef void (*lakatos_app_entry_t)(const LakatosApi* os);
@@ -283,6 +287,15 @@ static inline int lakatos_corner_size(const LakatosApi* os) {
     if (sz >= 8 && sz <= 24) return sz;
   }
   return 12;
+}
+
+// Helper for native apps to enable/disable the OS NW corner-exit intercept
+static inline void lakatos_set_corner_exit_enabled(const LakatosApi* os, bool enabled) {
+  if (os &&
+      os->struct_size >= offsetof(LakatosApi, set_corner_exit_enabled) + sizeof(os->set_corner_exit_enabled) &&
+      os->set_corner_exit_enabled) {
+    os->set_corner_exit_enabled(enabled);
+  }
 }
 
 // Helper for native apps to draw the standard NW corner Exit X mark
