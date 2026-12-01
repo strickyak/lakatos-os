@@ -35,6 +35,7 @@ extern "C" void tersetalk_main(const LakatosApi* os) {
 #include "tt_pen.h"
 #include "tt_vm.h"
 #include "tt_wm.h"
+#include "tt_world.h"
 
 #include <new>
 #include <stdlib.h>
@@ -113,10 +114,13 @@ static bool hostReadFile(void*, const char* path, tt::TtStr& out) {
 static bool hostWriteFile(void*, const char* path, const char* data, size_t len, bool append) {
   if (!gOs || !gOs->fs_write || !path) return false;
   if (!append) return gOs->fs_write(path, data, len);
-  tt::TtStr cur;
-  hostReadFile(nullptr, path, cur);
-  cur.append(data, len);
-  return gOs->fs_write(path, cur.c_str(), cur.size());
+  if (gOs->fs_stat && gOs->fs_write_at) {
+    LakatosFsEntry st;
+    if (gOs->fs_stat(path, &st) && !st.isDir && st.size >= 0) {
+      return gOs->fs_write_at(path, (uint32_t)st.size, data, len);
+    }
+  }
+  return gOs->fs_write(path, data, len);
 }
 
 static bool hostRemoveFile(void*, const char* path) {
@@ -187,6 +191,28 @@ extern "C" void tersetalk_main(const LakatosApi* os) {
 
   if (vm->preludePath[0] == '\0') {
     wm->showBanner("prelude.tt not found in VFS", 6000);
+  }
+
+  // Configure default change log (/sd/tersetalk/default.log if /sd mounted, else /flash)
+  {
+    LakatosFsEntry probe;
+    bool hasSd = (os->fs_ls && os->fs_ls("/sd", &probe, 1) >= 0);
+    const char* logDir  = hasSd ? "/sd/tersetalk" : "/flash/tersetalk";
+    const char* logPath = hasSd ? "/sd/tersetalk/default.log" : "/flash/tersetalk/default.log";
+    if (os->fs_mkdir) os->fs_mkdir(logDir, true);
+    strncpy(vm->worldName, "default", sizeof(vm->worldName) - 1);
+    vm->worldName[sizeof(vm->worldName) - 1] = '\0';
+    strncpy(vm->worldPath, logPath, sizeof(vm->worldPath) - 1);
+    vm->worldPath[sizeof(vm->worldPath) - 1] = '\0';
+
+    tt::TtStr logContent;
+    if (hostReadFile(nullptr, logPath, logContent) && !logContent.empty()) {
+      tt::TtStr logErr;
+      if (!tt::loadWorldBuffer(*vm, "default", logContent.data(), logContent.size(), false, &logErr)) {
+        wm->showBanner(logErr.c_str(), 5000);
+        vm->clearErr();
+      }
+    }
   }
 
   tt::openWorkspaceWindow(*wm);

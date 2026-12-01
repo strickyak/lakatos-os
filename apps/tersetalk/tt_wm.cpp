@@ -34,6 +34,13 @@ static void actReloadPrelude(WindowManager& wm, void*) {
     wm.vm.clearErr();
   }
 }
+static void actWipeDefaultLog(WindowManager& wm, void*) {
+  if (wm.vm.worldPath[0] && wm.vm.deleteVfsFile(wm.vm.worldPath)) {
+    wm.showBanner("Wiped default.log");
+  } else {
+    wm.showBanner("No default.log to wipe");
+  }
+}
 static void actOpenAppClass(WindowManager& wm, void* ctx) {
   const char* cname = (const char*)ctx;
   if (!cname) return;
@@ -230,6 +237,7 @@ void WindowManager::openGlobalMenu() {
   addMenuItem("Spirograph",     "", actOpenAppClass,  (void*)"SpiroApp");
   addMenuItem(maximized ? "Restore Win" : "Maximize Win", "", actToggleMax, nullptr);
   addMenuItem("Reload Prelude", "", actReloadPrelude, nullptr);
+  addMenuItem("Wipe default.log","", actWipeDefaultLog,nullptr);
   addMenuItem("Exit",           "", actExit,          nullptr);
 
   menuW = 132;
