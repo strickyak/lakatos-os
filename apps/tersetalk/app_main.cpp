@@ -183,11 +183,11 @@ extern "C" void tersetalk_main(const LakatosApi* os) {
 
   tt::WindowManager* wm = new (gWmBuf) tt::WindowManager(*vm, os);
   gWm = wm;
+  tt::initPenContext(os, wm);
 
   if (!vm->init(tt::kDefaultArenaBytes)) {
     wm->showBanner("TerseTalk heap init failed", 6000);
   }
-  tt::installPenPrimitives(*vm, os, wm);
 
   if (vm->preludePath[0] == '\0') {
     wm->showBanner("prelude.tt not found in VFS", 6000);

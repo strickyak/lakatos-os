@@ -220,6 +220,7 @@ struct LvNode {
 struct MethodScope {
   VM&                   vm;
   ObjCls*               onCls;
+  bool                  isClassSide;
   TtVec<uint32_t> instVars;    // Indexed by instVar slot [0..allVarCount-1]
   TtVec<uint32_t> localVars;   // User locals (args + assigned vars)
   uint16_t              numArgs        = 0;
@@ -227,8 +228,8 @@ struct MethodScope {
   uint16_t              maxLocals      = 0;
   bool                  capturesFrame  = false;
 
-  MethodScope(VM& v, ObjCls* cls) : vm(v), onCls(cls) {
-    if (cls && cls->allVarCount > 0 && cls->allVarSyms) {
+  MethodScope(VM& v, ObjCls* cls, bool clsSide) : vm(v), onCls(cls), isClassSide(clsSide) {
+    if (!clsSide && cls && cls->allVarCount > 0 && cls->allVarSyms) {
       instVars.assign(cls->allVarSyms, cls->allVarSyms + cls->allVarCount);
     }
   }
@@ -342,9 +343,10 @@ struct CodeBuilder {
     if (!emit) return 0;
     SendSite ss{};
     ss.selectorSym = selectorSym;
-    ss.cachedClsId = 0;
+    ss.cachedKey   = 0;
     ss.cachedGen   = 0;
     ss.cachedMeth  = nullptr;
+    ss.cachedPrim  = nullptr;
     ss.sourceLoc   = static_cast<uint16_t>(loc > 0xFFFFu ? 0xFFFFu : loc);
     uint16_t idx   = static_cast<uint16_t>(sendSites.size());
     sendSites.push_back(ss);
@@ -353,35 +355,50 @@ struct CodeBuilder {
 
   CompiledCode* buildCompiledCode(uint32_t methNameSym, bool isBlock) {
     VM& vm = scope.vm;
-    // Root all constants while allocating CompiledCode arrays
     TempRootGuard rg(vm);
     for (Oop c : consts) rg.push(c);
 
-    auto* cc = static_cast<CompiledCode*>(vm.allocExternal(sizeof(CompiledCode)));
-    memset(cc, 0, sizeof(CompiledCode));
+    auto align8 = [](size_t n) -> size_t { return (n + 7u) & ~static_cast<size_t>(7u); };
+    size_t bytesCode   = code.size() * sizeof(uint32_t);
+    size_t bytesConsts = consts.size() * sizeof(Oop);
+    size_t bytesSites  = sendSites.size() * sizeof(SendSite);
+    size_t bytesBlk    = (isBlock ? blkParams.size() : 0u) * sizeof(BlkParam);
 
+    size_t offCode   = align8(sizeof(CompiledCode));
+    size_t offConsts = align8(offCode + bytesCode);
+    size_t offSites  = align8(offConsts + bytesConsts);
+    size_t offBlk    = align8(offSites + bytesSites);
+    size_t totalSlab = align8(offBlk + bytesBlk);
+
+    uint8_t* slab = static_cast<uint8_t*>(vm.allocExternal(totalSlab));
+    if (!slab) return nullptr;
+    memset(slab, 0, totalSlab);
+
+    auto* cc          = reinterpret_cast<CompiledCode*>(slab);
+    cc->slabBytes     = static_cast<uint32_t>(totalSlab);
     cc->codeLen       = static_cast<uint32_t>(code.size());
-    cc->code          = cc->codeLen ? static_cast<uint32_t*>(vm.allocExternal(cc->codeLen * sizeof(uint32_t))) : nullptr;
-    if (cc->codeLen) memcpy(cc->code, code.data(), cc->codeLen * sizeof(uint32_t));
+    cc->code          = bytesCode ? reinterpret_cast<uint32_t*>(slab + offCode) : nullptr;
+    if (bytesCode) memcpy(cc->code, code.data(), bytesCode);
 
     cc->constCount    = static_cast<uint16_t>(consts.size());
-    cc->consts        = cc->constCount ? static_cast<Oop*>(vm.allocExternal(cc->constCount * sizeof(Oop))) : nullptr;
-    if (cc->constCount) memcpy(cc->consts, consts.data(), cc->constCount * sizeof(Oop));
+    cc->consts        = bytesConsts ? reinterpret_cast<Oop*>(slab + offConsts) : nullptr;
+    if (bytesConsts) memcpy(cc->consts, consts.data(), bytesConsts);
 
     cc->sendSiteCount = static_cast<uint16_t>(sendSites.size());
-    cc->sendSites     = cc->sendSiteCount ? static_cast<SendSite*>(vm.allocExternal(cc->sendSiteCount * sizeof(SendSite))) : nullptr;
-    if (cc->sendSiteCount) memcpy(cc->sendSites, sendSites.data(), cc->sendSiteCount * sizeof(SendSite));
+    cc->sendSites     = bytesSites ? reinterpret_cast<SendSite*>(slab + offSites) : nullptr;
+    if (bytesSites) memcpy(cc->sendSites, sendSites.data(), bytesSites);
 
     cc->numArgs       = isBlock ? static_cast<uint16_t>(blkParams.size()) : scope.numArgs;
     cc->numLocals     = scope.maxLocals;
     cc->onClsId       = scope.onCls ? scope.onCls->clsId : static_cast<uint16_t>(CLS_TMP);
     cc->methNameSym   = methNameSym;
+    cc->isClassSide   = scope.isClassSide;
     cc->capturesFrame = scope.capturesFrame;
 
-    if (isBlock && !blkParams.empty()) {
+    if (bytesBlk) {
       cc->blkParamCount = static_cast<uint8_t>(blkParams.size());
-      cc->blkParams     = static_cast<BlkParam*>(vm.allocExternal(blkParams.size() * sizeof(BlkParam)));
-      memcpy(cc->blkParams, blkParams.data(), blkParams.size() * sizeof(BlkParam));
+      cc->blkParams     = reinterpret_cast<BlkParam*>(slab + offBlk);
+      memcpy(cc->blkParams, blkParams.data(), bytesBlk);
     }
     return cc;
   }
@@ -826,7 +843,7 @@ struct Parser {
         return;
       }
     }
-    float fv = (float)strtod(s.c_str(), nullptr);
+    float fv = strtof(s.c_str(), nullptr);
     Oop   fo = vm().makeFloatChecked(fv);
     uint16_t k = cb.addConst(fo);
     cb.emitIns(OP_PUSH_CONST, 0, k);
@@ -1030,24 +1047,29 @@ struct Parser {
     if (!cb.emit) return 0;
 
     uint32_t blkSym = vm().internSym("__blk__");
-    CompiledCode* cc = blkCb.buildCompiledCode(blkSym, true);
     auto* m = reinterpret_cast<ObjMeth*>(
         vm().allocObj(CLS_USR_METH, OBJ_METH, 0, sizeof(ObjMeth)));
-    m->onClsId   = cb.scope.onCls ? cb.scope.onCls->clsId : static_cast<uint16_t>(CLS_TMP);
-    m->isPrim    = false;
-    m->nameSym   = blkSym;
-    m->abbrevSym = blkSym;
-    m->comp      = cc;
-    // Copy block source snippet for clean formatting
-    char* scopy = static_cast<char*>(vm().allocExternal(mc.innerLen + 1u));
-    memcpy(scopy, lex.src + mc.innerStart, mc.innerLen);
-    scopy[mc.innerLen] = '\0';
-    m->source     = scopy;
-    m->sourceLen  = static_cast<uint32_t>(mc.innerLen);
-    m->ownsSource = true;
-
-    Oop methOop = oopFromObj(&m->hdr);
+    if (!m) return 0;
+    m->onClsId     = cb.scope.onCls ? cb.scope.onCls->clsId : static_cast<uint16_t>(CLS_TMP);
+    m->isClassSide = cb.scope.isClassSide ? 1 : 0;
+    m->nameSym     = blkSym;
+    m->abbrevSym   = blkSym;
+    Oop methOop    = oopFromObj(&m->hdr);
     TempRootGuard rg(vm(), methOop);
+
+    CompiledCode* cc = blkCb.buildCompiledCode(blkSym, true);
+    if (!cc) return 0;
+    m->comp = cc;
+
+    char* scopy = static_cast<char*>(vm().allocExternal(mc.innerLen + 1u));
+    if (scopy) {
+      memcpy(scopy, lex.src + mc.innerStart, mc.innerLen);
+      scopy[mc.innerLen] = '\0';
+      m->source     = scopy;
+      m->sourceLen  = static_cast<uint32_t>(mc.innerLen);
+      m->ownsSource = 1;
+    }
+
     return cb.addConst(methOop);
   }
 
@@ -1466,9 +1488,9 @@ struct Parser {
 
 }  // namespace
 
-CompiledCode* compileMethod(VM& vm, ObjCls* onCls, uint32_t methNameSym,
+CompiledCode* compileMethod(VM& vm, ObjCls* onCls, bool isClassSide, uint32_t methNameSym,
                             const char* src, size_t srcLen) {
-  MethodScope scope(vm, onCls);
+  MethodScope scope(vm, onCls, isClassSide);
   const char* methName = vm.symCStr(methNameSym);
 
   // Determine implicit parameters a, b, c, ... from selector

@@ -1015,6 +1015,8 @@ static void refreshDirectory() {
     gDirListError = true;
     if (strncmp(gCurPath, "/sd", 3) == 0 && !lakatosSdIsMounted()) {
       snprintf(gStatusMsg, sizeof(gStatusMsg), "No MicroSD card detected");
+    } else if (strncmp(gCurPath, "/net", 4) == 0 && lakatosGetNetToPc()) {
+      snprintf(gStatusMsg, sizeof(gStatusMsg), "PC tether offline (-pc=dir)");
     } else if (strncmp(gCurPath, "/net", 4) == 0 && !lakatosWifiIsConnected()) {
       snprintf(gStatusMsg, sizeof(gStatusMsg), "Wi-Fi offline (set in CONFIG)");
     } else if (strncmp(gCurPath, "/net", 4) == 0 && strlen(lakatosGetSuperhighwayPassword()) == 0) {
@@ -1256,7 +1258,7 @@ static void drawFileBrowserScreen() {
   const TabDef tabs[3] = {
       {"/flash", "/flash",   4, 86},
       {"/sd",    "/sd Card", 94, 86},
-      {"/net",   "/net",     184, 82},
+      {"/net",   lakatosGetNetToPc() ? "/net>PC" : "/net", 184, 82},
   };
   for (int i = 0; i < 3; i++) {
     size_t plen = strlen(tabs[i].prefix);
@@ -1591,7 +1593,7 @@ static bool resolveAppVfsPathByName(const char* name, char* outPath, size_t outC
   const char* const dirs[3] = {"/sd/apps", "/net/apps", "/flash/apps"};
   for (int d = 0; d < 3; d++) {
     if (d == 0 && !lakatosSdIsMounted()) continue;
-    if (d == 1 && (!lakatosWifiIsConnected() || strlen(lakatosGetSuperhighwayPassword()) == 0)) continue;
+    if (d == 1 && !lakatosNetIsAvailable()) continue;
     snprintf(outPath, outCap, "%s/%s", dirs[d], fileName);
     LakatosFsEntry st;
     if (lakatosFsStat(outPath, &st) && !st.isDir) {
@@ -2025,6 +2027,9 @@ static void handleSerialCommandLine(const String& line) {
     handleFuseCommand(line);
     return;
   }
+  if (line.startsWith("@PCNET ") || line.startsWith("@PCNET_ENT ")) {
+    return;  // Ignore late/stray PC-tether /net replies
+  }
 
   if ((line == "q" || line == "Q" || (line.length() == 1 && line[0] == 3)) && gInConfigScreen) {
     gPleaseExitApp = true;
@@ -2033,12 +2038,13 @@ static void handleSerialCommandLine(const String& line) {
 
   if (line == "info") {
     const char* pw = lakatosGetSuperhighwayPassword();
-    Serial.printf("Lakatos OS v%u | ID: %s/%s | Airport: %s | Corner: %dpx | URL: %s | /net PW: %s | Wi-Fi: %s | Heap: %u\r\n",
+    Serial.printf("Lakatos OS v%u | ID: %s/%s | Airport: %s | Corner: %dpx | /net: %s | URL: %s | /net PW: %s | Wi-Fi: %s | Heap: %u\r\n",
                   LAKATOS_API_VERSION,
                   lakatosGetDeviceName(),
                   lakatosGetSerialNumber(),
                   lakatosGetAirportCode(),
                   lakatosGetCornerSize(),
+                  lakatosGetNetToPc() ? "PC (USB)" : "HTTP",
                   lakatosGetSuperhighwayUrl(),
                   (pw && pw[0]) ? pw : "(NOT SET)",
                   lakatosWifiIsConnected() ? "CONNECTED" : "OFFLINE",
@@ -2108,6 +2114,17 @@ static void handleSerialCommandLine(const String& line) {
       lakatosSetSuperhighwayPassword(pass.c_str());
       Serial.printf("Saved /net password to NVS (cyd_cfg) for Device ID %s/%s.\r\n",
                     lakatosGetDeviceName(), lakatosGetSerialNumber());
+      refreshShellOrMarkDirty();
+    }
+  } else if (line == "netpc" || line.startsWith("netpc ")) {
+    String arg = line.substring(5);
+    arg.trim();
+    if (arg.length() == 0) {
+      Serial.printf("/net to PC: %s\r\n", lakatosGetNetToPc() ? "ON" : "OFF");
+    } else {
+      bool en = (arg == "1" || arg.equalsIgnoreCase("on") || arg.equalsIgnoreCase("true"));
+      lakatosSetNetToPc(en);
+      Serial.printf("Saved /net to PC: %s\r\n", en ? "ON" : "OFF");
       refreshShellOrMarkDirty();
     }
   } else if (line.startsWith("neturl ")) {

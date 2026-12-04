@@ -8,8 +8,8 @@
 
 namespace tt {
 
-static constexpr uint32_t kDefaultArenaBytes = 36864u;  // 36 KB heap arena on ESP32
-static constexpr uint16_t kMaxClasses        = 96;
+static constexpr uint32_t kDefaultArenaBytes = 49152u;  // 48 KB self-contained arena on ESP32
+static constexpr uint16_t kMaxClasses        = 64;
 static constexpr uint16_t kMaxSymbols        = 640;
 static constexpr uint16_t kMaxTempRoots      = 64;
 static constexpr uint32_t kValueStackSize    = 256;
@@ -17,69 +17,35 @@ static constexpr uint16_t kMaxCallDepth      = 40;
 static constexpr uint16_t kMaxTryDepth       = 12;
 static constexpr size_t   kLogRingSize       = 12;
 static constexpr size_t   kPreludeBufSize    = 12800u;
+static constexpr size_t   kGcWorklistCap     = 192u;
 
 enum BuiltinClsId : uint16_t {
   CLS_NONE = 0,
   CLS_UR,
-  CLS_UR_CLS,
   CLS_OBJ,
-  CLS_OBJ_CLS,
   CLS_CLS,
-  CLS_CLS_CLS,
-  CLS_METACLS,
-  CLS_METACLS_CLS,
   CLS_SUPER,
-  CLS_SUPER_CLS,
   CLS_UNDEFINED,
-  CLS_UNDEFINED_CLS,
   CLS_NUM,
-  CLS_NUM_CLS,
   CLS_INT,
-  CLS_INT_CLS,
   CLS_FLOAT,
-  CLS_FLOAT_CLS,
   CLS_CHAR,
-  CLS_CHAR_CLS,
   CLS_STR,
-  CLS_STR_CLS,
-  CLS_BUF,
-  CLS_BUF_CLS,
-  CLS_BYTES,
-  CLS_BYTES_CLS,
   CLS_LIST,
-  CLS_LIST_CLS,
   CLS_DICT,
-  CLS_DICT_CLS,
   CLS_BLK,
-  CLS_BLK_CLS,
   CLS_METH,
-  CLS_METH_CLS,
-  CLS_PRIM_METH,
-  CLS_PRIM_METH_CLS,
   CLS_USR_METH,
-  CLS_USR_METH_CLS,
   CLS_FRAME,
-  CLS_FRAME_CLS,
   CLS_USR,
-  CLS_USR_CLS,
   CLS_TMP,
-  CLS_TMP_CLS,
   CLS_ORPHAN,
-  CLS_ORPHAN_CLS,
   CLS_SYS,
-  CLS_SYS_CLS,
   CLS_FILE,
-  CLS_FILE_CLS,
   CLS_JSON,
-  CLS_JSON_CLS,
-  CLS_HEX,
-  CLS_HEX_CLS,
   CLS_PEN,
-  CLS_PEN_CLS,
   CLS_BMP,
-  CLS_BMP_CLS,
   CLS_WIN,
-  CLS_WIN_CLS,
   CLS_FIRST_DYNAMIC
 };
 
@@ -159,6 +125,7 @@ struct VM {
   Oop           tempRoots[kMaxTempRoots];
   uint16_t      tempRootCount = 0;
   bool          gcInhibit     = false;
+  uint16_t      gcWorklist[kGcWorklistCap];
 
   char          worldName[32];
   char          worldPath[96];
@@ -199,8 +166,6 @@ struct VM {
 
   Oop newStr(const char* s, size_t len);
   Oop newStr(const char* s);
-  Oop newBytes(const uint8_t* b, size_t len);
-  Oop newBuf(const char* initStr = nullptr, size_t len = 0);
   Oop newList(uint32_t initialCap = 4);
   Oop newListFrom(const Oop* elems, uint32_t count);
   Oop newDict(uint32_t initialCap = 8);
@@ -224,13 +189,13 @@ struct VM {
   TtStr    toStdString(Oop v);
   TtStr    toReprString(Oop v);
 
-  Oop      defineClass(const char* name, uint16_t superClsId, bool isUsr, uint16_t fixedClsId = 0, uint16_t fixedMetaId = 0);
+  Oop      defineClass(const char* name, uint16_t superClsId, bool isUsr, uint16_t fixedClsId = 0);
   Oop      ensureSavedInstsDict(ObjCls* cls);
   void     defineVars(ObjCls* cls, const char* spaceSepVars, bool autoAccessors);
-  ObjMeth* addPrim(uint16_t clsId, const char* name, const char* abbrev, PrimFn fn);
-  ObjMeth* addUsrMeth(ObjCls* cls, const char* name, const char* abbrev,
-                      const char* src, size_t srcLen, bool ownsSrc, bool compileNow);
-  ObjMeth* lookupMeth(uint16_t startClsId, uint32_t selectorSym) const;
+  ObjMeth* addUsrMeth(ObjCls* cls, bool isClassSide, const char* name, const char* abbrev,
+                      const char* src, size_t srcLen, bool borrowStaticSrc, bool compileNow);
+  bool     resolveDispatch(uint16_t startClsId, bool isClassSide, uint32_t selectorSym,
+                           ObjMeth*& outUsr, PrimFn& outPrim) const;
 
   Oop invokeMeth(ObjMeth* meth, Oop rcvr, const Oop* args, uint8_t numArgs);
   Oop send(Oop rcvr, uint32_t selectorSym, const Oop* args, uint8_t numArgs);
@@ -251,6 +216,7 @@ struct VM {
   uint32_t nowMillis() const;
 };
 
-void installCorePrimitives(VM& vm);
+PrimFn findCorePrim(uint16_t clsId, bool isClassSide, const char* selector);
+void   collectClassPrims(uint16_t clsId, bool isClassSide, VM& vm, TtVec<Oop>& ioKeys);
 
 }  // namespace tt

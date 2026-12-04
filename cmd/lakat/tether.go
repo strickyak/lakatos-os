@@ -44,10 +44,25 @@ type TetherBridge struct {
 	pendSeq   string
 	pendEnts  []FuseRemoteEntry
 	pendReply chan fuseRpcReply
+
+	pcNetMu  sync.RWMutex
+	pcNetDir string
 }
 
 func NewTetherBridge() *TetherBridge {
 	return &TetherBridge{}
+}
+
+func (b *TetherBridge) SetPcNetDir(dir string) {
+	b.pcNetMu.Lock()
+	b.pcNetDir = dir
+	b.pcNetMu.Unlock()
+}
+
+func (b *TetherBridge) getPcNetDir() string {
+	b.pcNetMu.RLock()
+	defer b.pcNetMu.RUnlock()
+	return b.pcNetDir
 }
 
 func (b *TetherBridge) SetPort(p io.ReadWriteCloser) {
@@ -254,23 +269,364 @@ func (b *TetherBridge) FuseRmdir(vfsPath string) error {
 	return err
 }
 
+// resolvePcNetPath safely maps a CYD /net sub-path (starting with "/") under rootDir.
+func resolvePcNetPath(rootDir, subPath string) (string, error) {
+	if rootDir == "" {
+		return "", os.ErrNotExist
+	}
+	rootAbs, err := filepath.Abs(rootDir)
+	if err != nil {
+		return "", err
+	}
+	cleaned := path.Clean("/" + strings.TrimSpace(subPath))
+	if strings.Contains(cleaned, "..") {
+		return "", os.ErrPermission
+	}
+	relSub := strings.TrimPrefix(cleaned, "/")
+	target := filepath.Join(rootAbs, filepath.FromSlash(relSub))
+	rel, err := filepath.Rel(rootAbs, target)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return "", os.ErrPermission
+	}
+	return target, nil
+}
+
+func pcNetErrCode(err error) string {
+	if err == nil {
+		return "OK"
+	}
+	if os.IsNotExist(err) {
+		return "ENOENT"
+	}
+	if os.IsPermission(err) {
+		return "EACCES"
+	}
+	if os.IsExist(err) {
+		return "EEXIST"
+	}
+	return "EIO"
+}
+
+func (b *TetherBridge) handlePcNetLine(line string) {
+	// Format: @@PCNET <seq> <op> [args...]
+	line = strings.TrimRight(line, "\r\n")
+	if !strings.HasPrefix(line, "@@PCNET ") {
+		return
+	}
+	rest := strings.TrimSpace(line[len("@@PCNET "):])
+	parts := strings.SplitN(rest, " ", 3)
+	if len(parts) < 2 {
+		return
+	}
+	seq := parts[0]
+	op := parts[1]
+	args := ""
+	if len(parts) == 3 {
+		args = strings.TrimSpace(parts[2])
+	}
+
+	replyErr := func(code string) {
+		_ = b.WriteLine(fmt.Sprintf("@PCNET %s ERR %s", seq, code))
+	}
+	replyOk := func(tail string) {
+		if tail == "" {
+			_ = b.WriteLine(fmt.Sprintf("@PCNET %s OK", seq))
+		} else {
+			_ = b.WriteLine(fmt.Sprintf("@PCNET %s OK %s", seq, tail))
+		}
+	}
+
+	rootDir := b.getPcNetDir()
+	if rootDir == "" {
+		replyErr("ENODEV")
+		return
+	}
+
+	switch op {
+	case "STAT":
+		target, err := resolvePcNetPath(rootDir, args)
+		if err != nil {
+			replyErr("EINVAL")
+			return
+		}
+		fi, err := os.Stat(target)
+		if err != nil {
+			replyErr(pcNetErrCode(err))
+			return
+		}
+		isDir := 0
+		sz := fi.Size()
+		if fi.IsDir() {
+			isDir = 1
+			sz = 4096
+		}
+		replyOk(fmt.Sprintf("%d %d %d", isDir, sz, fi.ModTime().Unix()))
+
+	case "LS":
+		target, err := resolvePcNetPath(rootDir, args)
+		if err != nil {
+			replyErr("EINVAL")
+			return
+		}
+		ents, err := os.ReadDir(target)
+		if err != nil {
+			replyErr(pcNetErrCode(err))
+			return
+		}
+		count := 0
+		for _, de := range ents {
+			nm := de.Name()
+			if nm == "" || strings.ContainsAny(nm, "\r\n") {
+				continue
+			}
+			info, ierr := de.Info()
+			if ierr != nil {
+				continue
+			}
+			isDir := 0
+			sz := info.Size()
+			if de.IsDir() {
+				isDir = 1
+				sz = 0
+			}
+			_ = b.WriteLine(fmt.Sprintf("@PCNET_ENT %s %d %d %d %s",
+				seq, isDir, sz, info.ModTime().Unix(), nm))
+			count++
+		}
+		replyOk(strconv.Itoa(count))
+
+	case "READ":
+		// args: <subPath> <offset> <len>
+		spLen := strings.LastIndex(args, " ")
+		if spLen <= 0 {
+			replyErr("EINVAL")
+			return
+		}
+		reqLen, err1 := strconv.Atoi(strings.TrimSpace(args[spLen+1:]))
+		beforeLen := strings.TrimSpace(args[:spLen])
+		spOff := strings.LastIndex(beforeLen, " ")
+		if spOff <= 0 || err1 != nil || reqLen < 0 {
+			replyErr("EINVAL")
+			return
+		}
+		offset, err2 := strconv.ParseInt(strings.TrimSpace(beforeLen[spOff+1:]), 10, 64)
+		subPath := strings.TrimSpace(beforeLen[:spOff])
+		if err2 != nil || offset < 0 {
+			replyErr("EINVAL")
+			return
+		}
+		if reqLen > 1024 {
+			reqLen = 1024
+		}
+		if reqLen == 0 {
+			replyOk("0 -")
+			return
+		}
+		target, err := resolvePcNetPath(rootDir, subPath)
+		if err != nil {
+			replyErr("EINVAL")
+			return
+		}
+		f, err := os.Open(target)
+		if err != nil {
+			replyErr(pcNetErrCode(err))
+			return
+		}
+		defer f.Close()
+		buf := make([]byte, reqLen)
+		n, rerr := f.ReadAt(buf, offset)
+		if rerr != nil && rerr != io.EOF {
+			replyErr(pcNetErrCode(rerr))
+			return
+		}
+		if n <= 0 {
+			replyOk("0 -")
+			return
+		}
+		replyOk(fmt.Sprintf("%d %s", n, base64.StdEncoding.EncodeToString(buf[:n])))
+
+	case "WRITE":
+		// args: <subPath> <mode:W|A> <offset> <b64>
+		spB64 := strings.LastIndex(args, " ")
+		if spB64 <= 0 {
+			replyErr("EINVAL")
+			return
+		}
+		b64Str := strings.TrimSpace(args[spB64+1:])
+		beforeB64 := strings.TrimSpace(args[:spB64])
+		spOff := strings.LastIndex(beforeB64, " ")
+		if spOff <= 0 {
+			replyErr("EINVAL")
+			return
+		}
+		offset, err1 := strconv.ParseInt(strings.TrimSpace(beforeB64[spOff+1:]), 10, 64)
+		beforeOff := strings.TrimSpace(beforeB64[:spOff])
+		spMode := strings.LastIndex(beforeOff, " ")
+		if spMode <= 0 || err1 != nil || offset < 0 {
+			replyErr("EINVAL")
+			return
+		}
+		mode := strings.TrimSpace(beforeOff[spMode+1:])
+		subPath := strings.TrimSpace(beforeOff[:spMode])
+		target, err := resolvePcNetPath(rootDir, subPath)
+		if err != nil {
+			replyErr("EINVAL")
+			return
+		}
+		var raw []byte
+		if b64Str != "-" && b64Str != "" {
+			raw, err = base64.StdEncoding.DecodeString(b64Str)
+			if err != nil {
+				replyErr("EINVAL")
+				return
+			}
+		}
+		flags := os.O_CREATE | os.O_WRONLY
+		if mode == "W" && offset == 0 {
+			flags |= os.O_TRUNC
+		}
+		f, err := os.OpenFile(target, flags, 0o644)
+		if err != nil {
+			replyErr(pcNetErrCode(err))
+			return
+		}
+		if len(raw) > 0 {
+			_, err = f.WriteAt(raw, offset)
+		}
+		cerr := f.Close()
+		if err != nil {
+			replyErr(pcNetErrCode(err))
+			return
+		}
+		if cerr != nil {
+			replyErr(pcNetErrCode(cerr))
+			return
+		}
+		replyOk("")
+
+	case "MKDIR":
+		// args: <subPath> <parents:0|1>
+		sp := strings.LastIndex(args, " ")
+		if sp <= 0 {
+			replyErr("EINVAL")
+			return
+		}
+		parents := strings.TrimSpace(args[sp+1:]) == "1"
+		subPath := strings.TrimSpace(args[:sp])
+		target, err := resolvePcNetPath(rootDir, subPath)
+		if err != nil {
+			replyErr("EINVAL")
+			return
+		}
+		if parents {
+			err = os.MkdirAll(target, 0o755)
+		} else {
+			err = os.Mkdir(target, 0o755)
+		}
+		if err != nil {
+			replyErr(pcNetErrCode(err))
+			return
+		}
+		replyOk("")
+
+	case "RMDIR":
+		target, err := resolvePcNetPath(rootDir, args)
+		if err != nil {
+			replyErr("EINVAL")
+			return
+		}
+		fi, err := os.Stat(target)
+		if err != nil {
+			replyErr(pcNetErrCode(err))
+			return
+		}
+		if !fi.IsDir() {
+			replyErr("ENOTDIR")
+			return
+		}
+		if err := os.Remove(target); err != nil {
+			replyErr(pcNetErrCode(err))
+			return
+		}
+		replyOk("")
+
+	case "RM":
+		target, err := resolvePcNetPath(rootDir, args)
+		if err != nil {
+			replyErr("EINVAL")
+			return
+		}
+		fi, err := os.Stat(target)
+		if err != nil {
+			replyErr(pcNetErrCode(err))
+			return
+		}
+		if fi.IsDir() {
+			replyErr("EISDIR")
+			return
+		}
+		if err := os.Remove(target); err != nil {
+			replyErr(pcNetErrCode(err))
+			return
+		}
+		replyOk("")
+
+	case "DU":
+		target, err := resolvePcNetPath(rootDir, args)
+		if err != nil {
+			replyErr("EINVAL")
+			return
+		}
+		var sum int64
+		err = filepath.Walk(target, func(_ string, info os.FileInfo, werr error) error {
+			if werr != nil {
+				return werr
+			}
+			if !info.IsDir() {
+				sum += info.Size()
+			}
+			return nil
+		})
+		if err != nil {
+			replyErr(pcNetErrCode(err))
+			return
+		}
+		replyOk(strconv.FormatInt(sum, 10))
+
+	default:
+		replyErr("EINVAL")
+	}
+}
+
 // ReadPortLoop reads serial output from port, intercepts @@FUSE response lines
-// for b.handleFuseLine, and forwards any non-FUSE serial bytes to passthrough
+// and @@PCNET requests, and forwards any other serial bytes to passthrough
 // (if non-nil).
 func (b *TetherBridge) ReadPortLoop(port io.Reader, passthrough io.Writer) {
 	buf := make([]byte, 1024)
 	var lineBuf bytes.Buffer
-	capturingFuse := false
+	capturingProto := false
 	const fusePrefix = "@@FUSE"
+	const pcNetPrefix = "@@PCNET"
+	maxPrefixLen := len(pcNetPrefix)
+
+	matchesPrefix := func(s string) bool {
+		if len(s) <= len(fusePrefix) && fusePrefix[:len(s)] == s {
+			return true
+		}
+		if len(s) <= len(pcNetPrefix) && pcNetPrefix[:len(s)] == s {
+			return true
+		}
+		return strings.HasPrefix(s, fusePrefix) || strings.HasPrefix(s, pcNetPrefix)
+	}
 
 	for {
 		n, rerr := port.Read(buf)
 		if n > 0 {
 			var outBytes []byte
 			for _, ch := range buf[:n] {
-				if !capturingFuse {
+				if !capturingProto {
 					if ch == '@' {
-						capturingFuse = true
+						capturingProto = true
 						lineBuf.Reset()
 						lineBuf.WriteByte(ch)
 					} else {
@@ -280,10 +636,8 @@ func (b *TetherBridge) ReadPortLoop(port io.Reader, passthrough io.Writer) {
 				}
 
 				lineBuf.WriteByte(ch)
-				if lineBuf.Len() <= len(fusePrefix) {
-					if fusePrefix[:lineBuf.Len()] != lineBuf.String() {
-						// Not an @@FUSE packet; flush buffered bytes to passthrough.
-						// If the latest byte was '@', keep it as the start of a new candidate.
+				if lineBuf.Len() <= maxPrefixLen {
+					if !matchesPrefix(lineBuf.String()) {
 						raw := lineBuf.Bytes()
 						if ch == '@' && len(raw) > 1 {
 							outBytes = append(outBytes, raw[:len(raw)-1]...)
@@ -292,16 +646,23 @@ func (b *TetherBridge) ReadPortLoop(port io.Reader, passthrough io.Writer) {
 						} else {
 							outBytes = append(outBytes, raw...)
 							lineBuf.Reset()
-							capturingFuse = false
+							capturingProto = false
 						}
 					}
 					continue
 				}
 
 				if ch == '\n' {
-					b.handleFuseLine(lineBuf.String())
+					line := lineBuf.String()
 					lineBuf.Reset()
-					capturingFuse = false
+					capturingProto = false
+					if strings.HasPrefix(line, fusePrefix) {
+						b.handleFuseLine(line)
+					} else if strings.HasPrefix(line, pcNetPrefix+" ") {
+						go b.handlePcNetLine(line)
+					} else {
+						outBytes = append(outBytes, []byte(line)...)
+					}
 				}
 			}
 			if len(outBytes) > 0 && passthrough != nil {
@@ -579,6 +940,7 @@ func cmdTether(args []string) {
 	wire := fs.String("wire", "/dev/ttyUSB0", "Serial device connected to CYD (e.g. /dev/ttyUSB0 or /dev/ttyACM0)")
 	baud := fs.Uint("baud", 115200, "Serial baud rate")
 	mount := fs.String("mount", "/tmp/lakatos", "Linux FUSE mountpoint for /flash, /sd, and /net (empty to disable)")
+	pcDir := fs.String("pc", "", "Local PC directory to serve as /net over USB when CYD has '/net to PC' enabled")
 	reconnect := fs.Bool("reconnect", false, "Reconnect if the USB serial connection drops")
 	drain := fs.Duration("drain", 0, "If > 0, exit this duration after stdin reaches EOF (0 = keep streaming logs)")
 	fs.Parse(args)
@@ -592,6 +954,20 @@ func cmdTether(args []string) {
 	}
 
 	bridge := NewTetherBridge()
+	if *pcDir != "" {
+		absPc, err := filepath.Abs(*pcDir)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "lakat tether: invalid -pc directory %q: %v\n", *pcDir, err)
+			os.Exit(1)
+		}
+		fi, err := os.Stat(absPc)
+		if err != nil || !fi.IsDir() {
+			fmt.Fprintf(os.Stderr, "lakat tether: -pc directory %q does not exist or is not a directory\n", absPc)
+			os.Exit(1)
+		}
+		bridge.SetPcNetDir(absPc)
+		fmt.Fprintf(os.Stderr, "[tether serving /net from PC dir: %s]\n", absPc)
+	}
 	var cleanupMu sync.Mutex
 	cleanupFuse := func() {}
 	runCleanup := func() {
@@ -658,7 +1034,7 @@ func cmdTether(args []string) {
 			initCmds := fs.Args()
 			if len(initCmds) > 1 {
 				switch strings.ToLower(initCmds[0]) {
-				case "netpass", "shpass", "run", "preview", "cp", "ls", "dev", "spot", "wifi", "devname", "serial", "neturl", "airport":
+				case "netpass", "shpass", "netpc", "run", "preview", "cp", "ls", "dev", "spot", "wifi", "devname", "serial", "neturl", "airport":
 					initCmds = []string{strings.Join(initCmds, " ")}
 				}
 			}

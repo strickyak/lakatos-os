@@ -184,27 +184,34 @@ void VM::appendWorldEntry(const char* headerLine, const char* bodyText) {
 // ---------------------------------------------------------------------------
 // Class & Method Hierarchy Management
 // ---------------------------------------------------------------------------
-static uint16_t gGenerationCounter = 0; // incremented in allocRawCls
+static uint16_t gMethodCacheGen = 0;  // bumped (>= 1) whenever classes/vars/methods change
 
-static ObjCls* allocRawCls(VM& vm, uint16_t metaClsId, uint16_t thisClsId,
+static inline void bumpMethodCacheGen() {
+  if (++gMethodCacheGen == 0) gMethodCacheGen = 1;
+}
+
+static ObjCls* allocRawCls(VM& vm, uint16_t thisClsId,
                            uint16_t superClsId, const char* name, bool isUsr) {
-  auto* c = reinterpret_cast<ObjCls*>(vm.allocObj(metaClsId, OBJ_CLS, 0, sizeof(ObjCls)));
-  Oop cOop = oopFromObj(&c->hdr);
   if (thisClsId >= kMaxClasses) {
     vm.fail("Class table overflow (%s)", name);
     return nullptr;
   }
+  auto* c = reinterpret_cast<ObjCls*>(vm.allocObj(CLS_CLS, OBJ_CLS, 0, sizeof(ObjCls)));
+  if (!c) return nullptr;
+  Oop cOop = oopFromObj(&c->hdr);
   vm.classById[thisClsId] = cOop;
   if (thisClsId > vm.classCount) vm.classCount = thisClsId;
 
+  bumpMethodCacheGen();
   c->clsId          = thisClsId;
   c->superClsId     = superClsId;
-  c->generation     = gGenerationCounter++;
-  c->isUsrCls       = isUsr;
-  c->trace          = false;
+  c->generation     = gMethodCacheGen;
+  c->isUsrCls       = isUsr ? 1 : 0;
+  c->trace          = 0;
   c->nameSym        = vm.internSym(name);
   c->nameStr        = vm.newStr(name);
-  c->methDict       = vm.newDict(4);
+  c->instMethDict   = kOopNil;
+  c->clsMethDict    = kOopNil;
   c->myVarsList     = kOopNil;
   c->subsList       = kOopNil;
   c->savedInstsDict = kOopNil;
@@ -219,7 +226,9 @@ static ObjCls* allocRawCls(VM& vm, uint16_t metaClsId, uint16_t thisClsId,
       if (sup->allVarCount > 0) {
         c->allVarCount = sup->allVarCount;
         c->allVarSyms  = static_cast<uint32_t*>(vm.allocExternal(c->allVarCount * sizeof(uint32_t)));
-        memcpy(c->allVarSyms, sup->allVarSyms, c->allVarCount * sizeof(uint32_t));
+        if (c->allVarSyms) {
+          memcpy(c->allVarSyms, sup->allVarSyms, c->allVarCount * sizeof(uint32_t));
+        }
       }
     }
   }
@@ -228,8 +237,7 @@ static ObjCls* allocRawCls(VM& vm, uint16_t metaClsId, uint16_t thisClsId,
   return c;
 }
 
-Oop VM::defineClass(const char* name, uint16_t superClsId, bool isUsr,
-                    uint16_t fixedClsId, uint16_t fixedMetaId) {
+Oop VM::defineClass(const char* name, uint16_t superClsId, bool isUsr, uint16_t fixedClsId) {
   uint32_t nameSym = internSym(name);
   Oop existing = dictGet(globalsDict, makeSym(nameSym));
   if (existing != kOopNil) {
@@ -238,15 +246,8 @@ Oop VM::defineClass(const char* name, uint16_t superClsId, bool isUsr,
   ObjCls* sup = clsById(superClsId);
   if (!sup) return fail("Superclass id %u does not exist for <%s>", superClsId, name);
 
-  TtStr metaName(name);
-  metaName += "Cls";
-  uint16_t metaId = fixedMetaId ? fixedMetaId : static_cast<uint16_t>(classCount + 1);
-  uint16_t clsId  = fixedClsId  ? fixedClsId  : static_cast<uint16_t>(metaId + 1);
-
-  uint16_t supMetaId = sup->hdr.clsId;
-  allocRawCls(*this, CLS_METACLS, metaId, supMetaId, metaName.c_str(), false);
-  if (hasErr) return kOopNil;
-  ObjCls* newCls = allocRawCls(*this, metaId, clsId, superClsId, name, isUsr || sup->isUsrCls);
+  uint16_t clsId = fixedClsId ? fixedClsId : static_cast<uint16_t>(classCount + 1);
+  ObjCls* newCls = allocRawCls(*this, clsId, superClsId, name, isUsr || sup->isUsrCls);
   if (hasErr || !newCls) return kOopNil;
 
   if (!loadingWorld) {
@@ -302,20 +303,26 @@ static void recalcVarsBelow(VM& vm, ObjCls* c) {
   c->allVarCount = static_cast<uint16_t>(merged.size());
   if (c->allVarCount > 0) {
     c->allVarSyms = static_cast<uint32_t*>(vm.allocExternal(c->allVarCount * sizeof(uint32_t)));
-    memcpy(c->allVarSyms, merged.data(), c->allVarCount * sizeof(uint32_t));
+    if (c->allVarSyms) {
+      memcpy(c->allVarSyms, merged.data(), c->allVarCount * sizeof(uint32_t));
+    }
   }
-  c->generation = gGenerationCounter++;
+  bumpMethodCacheGen();
+  c->generation = gMethodCacheGen;
 
   // Invalidate any already-compiled methods on `c` so instVar slot offsets recompile lazily!
-  if (isObj(c->methDict)) {
-    auto* md = reinterpret_cast<ObjDict*>(objFromOop(c->methDict));
+  Oop dicts[2] = {c->instMethDict, c->clsMethDict};
+  for (int di = 0; di < 2; di++) {
+    if (!isObj(dicts[di])) continue;
+    auto* md = reinterpret_cast<ObjDict*>(objFromOop(dicts[di]));
+    if (!md->entries) continue;
     for (uint32_t i = 0; i < md->cap; i++) {
       Oop k = md->entries[i].key;
       if (k == kOopNull || k == kOopSuper) continue;
       Oop v = md->entries[i].val;
       if (isObj(v) && objFromOop(v)->format == OBJ_METH) {
         auto* m = reinterpret_cast<ObjMeth*>(objFromOop(v));
-        if (!m->isPrim && m->comp) {
+        if (m->comp) {
           freeCompiledCode(m->comp, vm.heap);
           m->comp = nullptr;
         }
@@ -339,6 +346,7 @@ static void recalcVarsBelow(VM& vm, ObjCls* c) {
 
 void VM::defineVars(ObjCls* cls, const char* spaceSepVars, bool autoAccessors) {
   if (!cls) return;
+  TempRootGuard rg(*this, oopFromObj(&cls->hdr));
   if (!isObj(cls->myVarsList)) cls->myVarsList = newList(2);
   auto* mv = reinterpret_cast<ObjList*>(objFromOop(cls->myVarsList));
   if (!mv) return;
@@ -371,16 +379,16 @@ void VM::defineVars(ObjCls* cls, const char* spaceSepVars, bool autoAccessors) {
       TtStr setterBody(nm);
       setterBody += "=a. me";
 
-      Oop eg = dictGet(cls->methDict, makeSym(internSym(nm.c_str(), nm.size())));
+      Oop eg = dictGet(cls->instMethDict, makeSym(internSym(nm.c_str(), nm.size())));
       if (!isObj(eg) || reinterpret_cast<ObjMeth*>(objFromOop(eg))->isAutoAccessor) {
-        ObjMeth* gm = addUsrMeth(cls, nm.c_str(), "", nm.c_str(), nm.size(), false, false);
-        if (gm) gm->isAutoAccessor = true;
+        ObjMeth* gm = addUsrMeth(cls, false, nm.c_str(), "", nm.c_str(), nm.size(), false, false);
+        if (gm) gm->isAutoAccessor = 1;
       }
 
-      Oop es = dictGet(cls->methDict, makeSym(internSym(setterSel.c_str(), setterSel.size())));
+      Oop es = dictGet(cls->instMethDict, makeSym(internSym(setterSel.c_str(), setterSel.size())));
       if (!isObj(es) || reinterpret_cast<ObjMeth*>(objFromOop(es))->isAutoAccessor) {
-        ObjMeth* sm = addUsrMeth(cls, setterSel.c_str(), "", setterBody.c_str(), setterBody.size(), false, false);
-        if (sm) sm->isAutoAccessor = true;
+        ObjMeth* sm = addUsrMeth(cls, false, setterSel.c_str(), "", setterBody.c_str(), setterBody.size(), false, false);
+        if (sm) sm->isAutoAccessor = 1;
       }
     }
     loadingWorld = prevLoad;
@@ -393,110 +401,113 @@ void VM::defineVars(ObjCls* cls, const char* spaceSepVars, bool autoAccessors) {
   }
 }
 
-ObjMeth* VM::addPrim(uint16_t clsId, const char* name, const char* abbrev, PrimFn fn) {
-  ObjCls* c = clsById(clsId);
-  if (!c) return nullptr;
-  auto* m = reinterpret_cast<ObjMeth*>(allocObj(CLS_PRIM_METH, OBJ_METH, 0, sizeof(ObjMeth)));
-  if (!m) return nullptr;
-  m->onClsId   = clsId;
-  m->isPrim       = true;
-  m->ownsSource   = false;
-  m->trace        = false;
-  m->isPrimordial = true;
-  m->isAutoAccessor = false;
-  m->nameSym   = internSym(name);
-  m->abbrevSym = (abbrev && abbrev[0]) ? internSym(abbrev) : m->nameSym;
-  m->prim      = fn;
-  m->comp      = nullptr;
-  m->source    = nullptr;
-  m->sourceLen = 0;
-
-  Oop mOop = oopFromObj(&m->hdr);
-  TempRootGuard rg(*this, mOop);
-  dictPut(c->methDict, makeSym(m->nameSym), mOop);
-  if (m->abbrevSym != m->nameSym) {
-    dictPut(c->methDict, makeSym(m->abbrevSym), mOop);
-  }
-  c->generation = gGenerationCounter++;
-  return m;
-}
-
-ObjMeth* VM::addUsrMeth(ObjCls* cls, const char* name, const char* abbrev,
+ObjMeth* VM::addUsrMeth(ObjCls* cls, bool isClassSide, const char* name, const char* abbrev,
                         const char* src, size_t srcLen, bool borrowStaticSrc, bool compileNow) {
   if (!cls) return nullptr;
+  TempRootGuard rg(*this, oopFromObj(&cls->hdr));
   uint32_t nSym = internSym(name);
   uint32_t aSym = (abbrev && abbrev[0]) ? internSym(abbrev) : nSym;
 
-  CompiledCode* cc = nullptr;
-  if (compileNow) {
-    cc = compileMethod(*this, cls, nSym, src, srcLen);
-  }
-
   auto* m = reinterpret_cast<ObjMeth*>(allocObj(CLS_USR_METH, OBJ_METH, 0, sizeof(ObjMeth)));
-  if (!m) {
-    if (cc) freeCompiledCode(cc, heap);
-    return nullptr;
-  }
-  m->onClsId   = cls->clsId;
-  m->isPrim       = false;
-  m->trace        = false;
-  m->isPrimordial = false;
-  m->isAutoAccessor = false;
-  m->nameSym   = nSym;
-  m->abbrevSym = aSym;
-  m->prim      = nullptr;
-  m->comp      = cc;
-  m->sourceLen = static_cast<uint32_t>(srcLen);
+  if (!m) return nullptr;
+  m->onClsId        = cls->clsId;
+  m->isClassSide    = isClassSide ? 1 : 0;
+  m->ownsSource     = 0;
+  m->trace          = 0;
+  m->isPrimordial   = 0;
+  m->isAutoAccessor = 0;
+  m->nameSym        = nSym;
+  m->abbrevSym      = aSym;
+  m->comp           = nullptr;
+  m->source         = nullptr;
+  m->sourceLen      = 0;
+
+  Oop mOop = oopFromObj(&m->hdr);
+  rg.push(mOop);
 
   if (borrowStaticSrc) {
     m->source     = src;
-    m->ownsSource = false;
+    m->sourceLen  = static_cast<uint32_t>(srcLen);
+    m->ownsSource = 0;
   } else {
     char* copy = static_cast<char*>(allocExternal(srcLen + 1u));
-    if (!copy) {
-      if (cc) freeCompiledCode(cc, heap);
-      return nullptr;
-    }
+    if (!copy) return nullptr;
     if (srcLen > 0 && src) memcpy(copy, src, srcLen);
-    copy[srcLen] = '\0';
+    copy[srcLen]  = '\0';
     m->source     = copy;
-    m->ownsSource = true;
+    m->sourceLen  = static_cast<uint32_t>(srcLen);
+    m->ownsSource = 1;
   }
 
-  Oop mOop = oopFromObj(&m->hdr);
-  TempRootGuard rg(*this, mOop);
-  dictPut(cls->methDict, makeSym(nSym), mOop);
-  if (aSym != nSym) {
-    dictPut(cls->methDict, makeSym(aSym), mOop);
+  if (compileNow) {
+    m->comp = compileMethod(*this, cls, isClassSide, nSym, m->source, m->sourceLen);
+    if (hasErr || !m->comp) return nullptr;
   }
-  cls->generation = gGenerationCounter++;
+
+  Oop& dictSlot = isClassSide ? cls->clsMethDict : cls->instMethDict;
+  if (!isObj(dictSlot)) {
+    dictSlot = newDict(4);
+    if (!isObj(dictSlot)) return nullptr;
+  }
+  dictPut(dictSlot, makeSym(nSym), mOop);
+  if (aSym != nSym) {
+    dictPut(dictSlot, makeSym(aSym), mOop);
+  }
+  bumpMethodCacheGen();
+  cls->generation = gMethodCacheGen;
 
   if (!loadingWorld) {
     TtStr cname = toStdString(oopFromObj(&cls->hdr));
     TtStr body(m->source, m->sourceLen);
-    TtStr hdr1 = "meth " + cname + " " + symCStr(nSym);
+    const char* verb = isClassSide ? "clsmeth " : "meth ";
+    TtStr hdr1(verb);
+    hdr1 += cname;
+    hdr1 += " ";
+    hdr1 += symCStr(nSym);
     appendWorldEntry(hdr1.c_str(), body.c_str());
     if (aSym != nSym) {
-      TtStr hdr2 = "meth " + cname + " " + symCStr(aSym);
+      TtStr hdr2(verb);
+      hdr2 += cname;
+      hdr2 += " ";
+      hdr2 += symCStr(aSym);
       appendWorldEntry(hdr2.c_str(), body.c_str());
     }
   }
   return m;
 }
 
-ObjMeth* VM::lookupMeth(uint16_t startClsId, uint32_t selectorSym) const {
+bool VM::resolveDispatch(uint16_t startClsId, bool isClassSide, uint32_t selectorSym,
+                         ObjMeth*& outUsr, PrimFn& outPrim) const {
+  outUsr  = nullptr;
+  outPrim = nullptr;
   Oop key = makeSym(selectorSym);
-  uint16_t cid = startClsId;
+  const char* selStr = symCStr(selectorSym);
+
+  uint16_t cid   = startClsId;
+  bool     cSide = isClassSide;
   while (cid != 0) {
     ObjCls* c = clsById(cid);
     if (!c) break;
-    Oop mOop = dictGet(c->methDict, key);
-    if (isObj(mOop)) {
-      return reinterpret_cast<ObjMeth*>(objFromOop(mOop));
+    Oop dict = cSide ? c->clsMethDict : c->instMethDict;
+    if (isObj(dict)) {
+      Oop mOop = dictGet(dict, key);
+      if (isObj(mOop) && objFromOop(mOop)->format == OBJ_METH) {
+        outUsr = reinterpret_cast<ObjMeth*>(objFromOop(mOop));
+        return true;
+      }
+    }
+    PrimFn pf = findCorePrim(cid, cSide, selStr);
+    if (pf) {
+      outPrim = pf;
+      return true;
     }
     cid = c->superClsId;
+    if (cid == 0 && cSide) {
+      cid   = CLS_CLS;
+      cSide = false;
+    }
   }
-  return nullptr;
+  return false;
 }
 
 // Helper to access instVar slots on either `ObjSlots` (`Usr`) OR `ObjCls` (for class vars on `*Cls`!)
@@ -542,7 +553,7 @@ static Oop pushUsrFrameAndPrepare(VM& vm, ObjMeth* meth, Oop rcvr,
     rg.push(existingHeapFrame);
     for (uint8_t i = 0; i < numArgs; i++) rg.push(args[i]);
     ObjCls* onCls = vm.clsById(meth->onClsId);
-    meth->comp = compileMethod(vm, onCls, meth->nameSym, meth->source, meth->sourceLen);
+    meth->comp = compileMethod(vm, onCls, meth->isClassSide != 0, meth->nameSym, meth->source, meth->sourceLen);
     if (vm.hasErr || !meth->comp) return kOopNil;
   }
   CompiledCode* comp = meth->comp;
@@ -942,37 +953,46 @@ load_frame:
 
           case OP_SEND:
           generic_send: {
-            uint8_t   nArgs = insA(ins);
-            SendSite& ss    = comp->sendSites[insBC(ins)];
-            Oop       rcvr  = vm.stack[vm.sp - nArgs - 1];
+            uint8_t   nArgs      = insA(ins);
+            SendSite& ss         = comp->sendSites[insBC(ins)];
+            Oop       rcvr       = vm.stack[vm.sp - nArgs - 1];
             ObjMeth*  targetMeth = nullptr;
+            PrimFn    targetPrim = nullptr;
 
             if (rcvr == kOopSuper) {
-              // Superclass lookup starting above the lexical owner class of current method!
               ObjCls* lexicalCls = vm.clsById(comp->onClsId);
               uint16_t supId = lexicalCls ? lexicalCls->superClsId : 0;
-              targetMeth = vm.lookupMeth(supId, ss.selectorSym);
+              bool supSide   = comp->isClassSide;
+              if (supId == 0 && supSide) {
+                supId   = CLS_CLS;
+                supSide = false;
+              }
+              vm.resolveDispatch(supId, supSide, ss.selectorSym, targetMeth, targetPrim);
               rcvr = self;
               vm.stack[vm.sp - nArgs - 1] = self;
             } else {
-              uint16_t rClsId = vm.oopClsId(rcvr);
-              ObjCls*  rCls   = vm.clsById(rClsId);
-              if (rCls && ss.cachedClsId == rClsId && ss.cachedGen == rCls->generation && ss.cachedMeth) {
+              bool isClsSide = isObj(rcvr) && objFromOop(rcvr)->format == OBJ_CLS;
+              uint16_t rClsId = isClsSide
+                  ? reinterpret_cast<ObjCls*>(objFromOop(rcvr))->clsId
+                  : vm.oopClsId(rcvr);
+              uint16_t key = static_cast<uint16_t>(rClsId | (isClsSide ? 0x8000u : 0u));
+              if (ss.cachedKey == key && ss.cachedGen == gMethodCacheGen && (ss.cachedMeth || ss.cachedPrim)) {
                 targetMeth = ss.cachedMeth;
-              } else {
-                targetMeth = vm.lookupMeth(rClsId, ss.selectorSym);
-                if (targetMeth && rCls) {
-                  ss.cachedClsId = rClsId;
-                  ss.cachedGen   = rCls->generation;
-                  ss.cachedMeth  = targetMeth;
-                }
+                targetPrim = ss.cachedPrim;
+              } else if (vm.resolveDispatch(rClsId, isClsSide, ss.selectorSym, targetMeth, targetPrim)) {
+                ss.cachedKey  = key;
+                ss.cachedGen  = gMethodCacheGen;
+                ss.cachedMeth = targetMeth;
+                ss.cachedPrim = targetPrim;
               }
             }
 
-            if (!targetMeth) {
+            if (!targetMeth && !targetPrim) {
               cf->pc = pc;
-              ObjCls* rCls = vm.oopCls(rcvr);
-              TtStr cname = rCls ? vm.toStdString(oopFromObj(&rCls->hdr)) : "?";
+              bool isClsSide = isObj(rcvr) && objFromOop(rcvr)->format == OBJ_CLS;
+              ObjCls* rCls   = isClsSide ? reinterpret_cast<ObjCls*>(objFromOop(rcvr)) : vm.oopCls(rcvr);
+              TtStr cname    = rCls ? vm.toStdString(oopFromObj(&rCls->hdr)) : TtStr("?");
+              if (isClsSide) cname += " class";
               vm.fail("MessageNotUnderstood: <%s> on <%s> (%s)",
                       vm.symCStr(ss.selectorSym), cname.c_str(), vm.toStdString(rcvr).c_str());
               break;
@@ -980,18 +1000,17 @@ load_frame:
 
             cf->pc = pc;
             const Oop* argPtr = &vm.stack[vm.sp - nArgs];
-            if (targetMeth->isPrim) {
-              Oop res = targetMeth->prim(vm, rcvr, argPtr, nArgs);
+            if (targetPrim) {
+              Oop res = targetPrim(vm, rcvr, argPtr, nArgs);
               vm.sp -= (nArgs + 1u);
               vm.stack[vm.sp++] = res;
-              // Refresh pointers in case primitive modified stack frames? No, frameCount unchanged!
             } else {
-              // Copy args out before popping receiver+args from caller's expression stack
               Oop argBuf[16];
               if (nArgs > 16) { vm.fail("Too many method arguments (%u)", nArgs); break; }
               for (uint8_t i = 0; i < nArgs; i++) argBuf[i] = argPtr[i];
               vm.sp -= (nArgs + 1u);
               pushUsrFrameAndPrepare(vm, targetMeth, rcvr, argBuf, nArgs);
+              if (vm.hasErr) break;
               goto load_frame;
             }
             break;
@@ -1206,10 +1225,7 @@ load_frame:
 }
 
 Oop VM::invokeMeth(ObjMeth* meth, Oop rcvr, const Oop* args, uint8_t numArgs) {
-  if (hasErr) return kOopNil;
-  if (meth->isPrim) {
-    return meth->prim(*this, rcvr, args, numArgs);
-  }
+  if (hasErr || !meth) return kOopNil;
   uint16_t savedDepth = frameCount;
   pushUsrFrameAndPrepare(*this, meth, rcvr, args, numArgs);
   if (hasErr) return kOopNil;
@@ -1218,13 +1234,17 @@ Oop VM::invokeMeth(ObjMeth* meth, Oop rcvr, const Oop* args, uint8_t numArgs) {
 
 Oop VM::send(Oop rcvr, uint32_t selectorSym, const Oop* args, uint8_t numArgs) {
   if (hasErr) return kOopNil;
-  uint16_t cid = oopClsId(rcvr);
-  ObjMeth* m   = lookupMeth(cid, selectorSym);
-  if (!m) {
-    ObjCls* c = oopCls(rcvr);
-    TtStr cn = c ? toStdString(oopFromObj(&c->hdr)) : TtStr("?");
+  bool isClsSide = isObj(rcvr) && objFromOop(rcvr)->format == OBJ_CLS;
+  uint16_t cid   = isClsSide ? reinterpret_cast<ObjCls*>(objFromOop(rcvr))->clsId : oopClsId(rcvr);
+  ObjMeth* m     = nullptr;
+  PrimFn   pf    = nullptr;
+  if (!resolveDispatch(cid, isClsSide, selectorSym, m, pf)) {
+    ObjCls* c = isClsSide ? reinterpret_cast<ObjCls*>(objFromOop(rcvr)) : oopCls(rcvr);
+    TtStr cn  = c ? toStdString(oopFromObj(&c->hdr)) : TtStr("?");
+    if (isClsSide) cn += " class";
     return fail("MessageNotUnderstood: <%s> on <%s>", symCStr(selectorSym), cn.c_str());
   }
+  if (pf) return pf(*this, rcvr, args, numArgs);
   return invokeMeth(m, rcvr, args, numArgs);
 }
 
@@ -1304,28 +1324,27 @@ Oop VM::evalCode(Oop rcvr, const char* code, const Oop* args, uint8_t numArgs) {
     for (uint8_t i = 0; i < numArgs; i++) evalSel += "eval:";
   }
 
-  ObjCls* cls = oopCls(rcvr);
+  bool isClsSide = isObj(rcvr) && objFromOop(rcvr)->format == OBJ_CLS;
+  ObjCls* cls    = isClsSide ? reinterpret_cast<ObjCls*>(objFromOop(rcvr)) : oopCls(rcvr);
   uint32_t selSym = internSym(evalSel.c_str(), evalSel.size());
   size_t len = code ? strlen(code) : 0;
 
-  CompiledCode* cc = compileMethod(*this, cls, selSym, code ? code : "", len);
-  if (hasErr || !cc) return kOopNil;
   auto* m = reinterpret_cast<ObjMeth*>(allocObj(CLS_USR_METH, OBJ_METH, 0, sizeof(ObjMeth)));
-  if (!m) {
-    if (cc) freeCompiledCode(cc, heap);
-    return kOopNil;
-  }
-  if (hasErr) return kOopNil;
-  m->onClsId    = cls ? cls->clsId : static_cast<uint16_t>(CLS_TMP);
-  m->isPrim     = false;
-  m->ownsSource = false;
-  m->nameSym    = selSym;
-  m->abbrevSym  = selSym;
-  m->comp       = cc;
-  m->source     = nullptr;
-  m->sourceLen  = 0;
-
+  if (!m || hasErr) return kOopNil;
+  m->onClsId     = cls ? cls->clsId : static_cast<uint16_t>(CLS_TMP);
+  m->isClassSide = isClsSide ? 1 : 0;
+  m->ownsSource  = 0;
+  m->nameSym     = selSym;
+  m->abbrevSym   = selSym;
+  m->comp        = nullptr;
+  m->source      = nullptr;
+  m->sourceLen   = 0;
   rg.push(oopFromObj(&m->hdr));
+
+  CompiledCode* cc = compileMethod(*this, cls, isClsSide, selSym, code ? code : "", len);
+  if (hasErr || !cc) return kOopNil;
+  m->comp = cc;
+
   return invokeMeth(m, rcvr, args, numArgs);
 }
 
@@ -1365,67 +1384,39 @@ void VM::bootstrapCore() {
   symStr    = internSym("str");
   symEquals = internSym("equals:");
 
-  globalsDict = newDict(128);
+  globalsDict = newDict(64);
 
-  // Bootstrap the parallel Class / Metaclass cycle (matching Terp.java!)
-  ObjCls* cUrCls      = allocRawCls(*this, CLS_METACLS, CLS_UR_CLS,      0,          "UrCls",      false);
-  ObjCls* cUr         = allocRawCls(*this, CLS_UR_CLS,  CLS_UR,          0,          "Ur",         false);
-  ObjCls* cObjCls     = allocRawCls(*this, CLS_METACLS, CLS_OBJ_CLS,     CLS_UR_CLS, "ObjCls",     false);
-  ObjCls* cObj        = allocRawCls(*this, CLS_OBJ_CLS, CLS_OBJ,         CLS_UR,     "Obj",        false);
-  ObjCls* cClsCls     = allocRawCls(*this, CLS_METACLS, CLS_CLS_CLS,     CLS_OBJ_CLS,"ClsCls",     false);
-  ObjCls* cCls        = allocRawCls(*this, CLS_CLS_CLS, CLS_CLS,         CLS_OBJ,    "Cls",        false);
-  ObjCls* cMetaclsCls = allocRawCls(*this, CLS_METACLS, CLS_METACLS_CLS, CLS_OBJ_CLS,"MetaclsCls", false);
-  ObjCls* cMetacls    = allocRawCls(*this, CLS_METACLS_CLS, CLS_METACLS, CLS_CLS,    "Metacls",    false);
+  // Bootstrap compact metaclassless class hierarchy (every ObjCls has hdr.clsId == CLS_CLS)
+  allocRawCls(*this, CLS_UR,        0,        "Ur",        false);
+  allocRawCls(*this, CLS_OBJ,       CLS_UR,   "Obj",       false);
+  allocRawCls(*this, CLS_CLS,       CLS_OBJ,  "Cls",       false);
+  allocRawCls(*this, CLS_SUPER,     CLS_UR,   "Super",     false);
+  allocRawCls(*this, CLS_UNDEFINED, CLS_OBJ,  "Undefined", false);
+  allocRawCls(*this, CLS_NUM,       CLS_OBJ,  "Num",       false);
+  allocRawCls(*this, CLS_INT,       CLS_NUM,  "Int",       false);
+  allocRawCls(*this, CLS_FLOAT,     CLS_NUM,  "Float",     false);
+  allocRawCls(*this, CLS_CHAR,      CLS_OBJ,  "Char",      false);
+  allocRawCls(*this, CLS_STR,       CLS_OBJ,  "Str",       false);
+  allocRawCls(*this, CLS_LIST,      CLS_OBJ,  "List",      false);
+  allocRawCls(*this, CLS_DICT,      CLS_OBJ,  "Dict",      false);
+  allocRawCls(*this, CLS_BLK,       CLS_OBJ,  "Blk",       false);
+  allocRawCls(*this, CLS_METH,      CLS_OBJ,  "Meth",      false);
+  allocRawCls(*this, CLS_USR_METH,  CLS_METH, "UsrMeth",   false);
+  allocRawCls(*this, CLS_FRAME,     CLS_OBJ,  "Frame",     false);
+  allocRawCls(*this, CLS_USR,       CLS_OBJ,  "Usr",       true);
+  allocRawCls(*this, CLS_TMP,       CLS_USR,  "Tmp",       true);
+  allocRawCls(*this, CLS_ORPHAN,    CLS_USR,  "Orphan",    true);
+  allocRawCls(*this, CLS_SYS,       CLS_OBJ,  "Sys",       false);
+  allocRawCls(*this, CLS_FILE,      CLS_OBJ,  "File",      false);
+  allocRawCls(*this, CLS_JSON,      CLS_OBJ,  "Json",      false);
+  allocRawCls(*this, CLS_PEN,       CLS_OBJ,  "Pen",       false);
+  allocRawCls(*this, CLS_BMP,       CLS_OBJ,  "Bmp",       false);
+  allocRawCls(*this, CLS_WIN,       CLS_OBJ,  "Win",       false);
 
-  (void)cUr; (void)cObj; (void)cObjCls; (void)cClsCls; (void)cMetaclsCls; (void)cMetacls;
-  // Patch UrCls.superCls = Cls (so all *Cls inherit Cls instance methods!)
-  cUrCls->superClsId = CLS_CLS;
-  if (!isObj(cCls->subsList)) cCls->subsList = newList(2);
-  listAppend(cCls->subsList, cUrCls->nameStr);
+  // Compatibility aliases: `Vec` -> `List`, `Ink` -> `Pen`
+  dictPut(globalsDict, makeSym(internSym("vec")), classById[CLS_LIST]);
+  dictPut(globalsDict, makeSym(internSym("ink")), classById[CLS_PEN]);
 
-  auto bootPair = [&](uint16_t clsId, uint16_t metaId, const char* name,
-                      uint16_t supId, uint16_t supMetaId, bool isUsr) {
-    TtStr mname(name);
-    mname += "Cls";
-    allocRawCls(*this, CLS_METACLS, metaId, supMetaId, mname.c_str(), false);
-    allocRawCls(*this, metaId, clsId, supId, name, isUsr);
-  };
-
-  bootPair(CLS_SUPER,     CLS_SUPER_CLS,     "Super",     CLS_UR,   CLS_UR_CLS,   false);
-  bootPair(CLS_UNDEFINED, CLS_UNDEFINED_CLS, "Undefined", CLS_OBJ,  CLS_OBJ_CLS,  false);
-  bootPair(CLS_NUM,       CLS_NUM_CLS,       "Num",       CLS_OBJ,  CLS_OBJ_CLS,  false);
-  bootPair(CLS_INT,       CLS_INT_CLS,       "Int",       CLS_NUM,  CLS_NUM_CLS,  false);
-  bootPair(CLS_FLOAT,     CLS_FLOAT_CLS,     "Float",     CLS_NUM,  CLS_NUM_CLS,  false);
-  bootPair(CLS_CHAR,      CLS_CHAR_CLS,      "Char",      CLS_OBJ,  CLS_OBJ_CLS,  false);
-  bootPair(CLS_STR,       CLS_STR_CLS,       "Str",       CLS_OBJ,  CLS_OBJ_CLS,  false);
-  bootPair(CLS_BUF,       CLS_BUF_CLS,       "Buf",       CLS_OBJ,  CLS_OBJ_CLS,  false);
-  bootPair(CLS_BYTES,     CLS_BYTES_CLS,     "Bytes",     CLS_OBJ,  CLS_OBJ_CLS,  false);
-  bootPair(CLS_LIST,      CLS_LIST_CLS,      "List",      CLS_OBJ,  CLS_OBJ_CLS,  false);
-  bootPair(CLS_DICT,      CLS_DICT_CLS,      "Dict",      CLS_OBJ,  CLS_OBJ_CLS,  false);
-  bootPair(CLS_BLK,       CLS_BLK_CLS,       "Blk",       CLS_OBJ,  CLS_OBJ_CLS,  false);
-  bootPair(CLS_METH,      CLS_METH_CLS,      "Meth",      CLS_OBJ,  CLS_OBJ_CLS,  false);
-  bootPair(CLS_PRIM_METH, CLS_PRIM_METH_CLS, "PrimMeth",  CLS_METH, CLS_METH_CLS, false);
-  bootPair(CLS_USR_METH,  CLS_USR_METH_CLS,  "UsrMeth",   CLS_METH, CLS_METH_CLS, false);
-  bootPair(CLS_FRAME,     CLS_FRAME_CLS,     "Frame",     CLS_OBJ,  CLS_OBJ_CLS,  false);
-  bootPair(CLS_USR,       CLS_USR_CLS,       "Usr",       CLS_OBJ,  CLS_OBJ_CLS,  true);
-  bootPair(CLS_TMP,       CLS_TMP_CLS,       "Tmp",       CLS_USR,  CLS_USR_CLS,  true);
-  bootPair(CLS_ORPHAN,    CLS_ORPHAN_CLS,    "Orphan",    CLS_USR,  CLS_USR_CLS,  true);
-  bootPair(CLS_SYS,       CLS_SYS_CLS,       "Sys",       CLS_OBJ,  CLS_OBJ_CLS,  false);
-  bootPair(CLS_FILE,      CLS_FILE_CLS,      "File",      CLS_OBJ,  CLS_OBJ_CLS,  false);
-  bootPair(CLS_JSON,      CLS_JSON_CLS,      "Json",      CLS_OBJ,  CLS_OBJ_CLS,  false);
-  bootPair(CLS_HEX,       CLS_HEX_CLS,       "Hex",       CLS_OBJ,  CLS_OBJ_CLS,  false);
-  bootPair(CLS_PEN,       CLS_PEN_CLS,       "Pen",       CLS_OBJ,  CLS_OBJ_CLS,  false);
-  bootPair(CLS_BMP,       CLS_BMP_CLS,       "Bmp",       CLS_OBJ,  CLS_OBJ_CLS,  false);
-  bootPair(CLS_WIN,       CLS_WIN_CLS,       "Win",       CLS_OBJ,  CLS_OBJ_CLS,  false);
-
-  // Register compatibility aliases: `Vec` -> `List`, `VecCls` -> `ListCls`, `Ink` -> `Pen`, `JavMeth` -> `PrimMeth`
-  dictPut(globalsDict, makeSym(internSym("vec")),     classById[CLS_LIST]);
-  dictPut(globalsDict, makeSym(internSym("veccls")),  classById[CLS_LIST_CLS]);
-  dictPut(globalsDict, makeSym(internSym("ink")),     classById[CLS_PEN]);
-  dictPut(globalsDict, makeSym(internSym("inkcls")),  classById[CLS_PEN_CLS]);
-  dictPut(globalsDict, makeSym(internSym("javmeth")), classById[CLS_PRIM_METH]);
-
-  installCorePrimitives(*this);
   gcInhibit = false;
 }
 
@@ -1435,14 +1426,17 @@ void VM::markPrimordialState() {
     if (!c) continue;
     c->isPrimordial = 1;
     c->varsModified = 0;
-    if (isObj(c->methDict)) {
-      auto* md = reinterpret_cast<ObjDict*>(objFromOop(c->methDict));
+    Oop dicts[2] = {c->instMethDict, c->clsMethDict};
+    for (int di = 0; di < 2; di++) {
+      if (!isObj(dicts[di])) continue;
+      auto* md = reinterpret_cast<ObjDict*>(objFromOop(dicts[di]));
+      if (!md->entries) continue;
       for (uint32_t j = 0; j < md->cap; j++) {
         Oop k = md->entries[j].key;
         if (k == kOopNull || k == kOopSuper) continue;
         Oop v = md->entries[j].val;
         if (isObj(v) && objFromOop(v)->format == OBJ_METH) {
-          reinterpret_cast<ObjMeth*>(objFromOop(v))->isPrimordial = true;
+          reinterpret_cast<ObjMeth*>(objFromOop(v))->isPrimordial = 1;
         }
       }
     }
@@ -1469,12 +1463,35 @@ bool VM::loadPreludeFromVfs(TtStr* outErr) {
       }
     } else {
       TtStr content;
-      if (readVfsFile(candidates[i], content) && !content.empty() &&
-          content.size() < sizeof(preludeStaticBuf)) {
-        memcpy(preludeStaticBuf, content.data(), content.size());
-        preludeStaticBuf[content.size()] = '\0';
-        preludeStaticLen = (uint32_t)content.size();
-        got = true;
+      if (readVfsFile(candidates[i], content) && !content.empty()) {
+        size_t outLen = 0;
+        bool atStart = true;
+        bool skipLine = false;
+        bool fits = true;
+        for (size_t k = 0; k < content.size(); k++) {
+          char c = content[k];
+          if (atStart) {
+            if (c == '#' || c == '\r' || c == '\n') {
+              skipLine = (c == '#');
+              atStart  = (c == '\r' || c == '\n');
+              continue;
+            }
+            atStart = false;
+          }
+          if (c == '\n') {
+            atStart = true;
+            if (skipLine) { skipLine = false; continue; }
+          }
+          if (!skipLine && c != '\r') {
+            if (outLen >= sizeof(preludeStaticBuf) - 1u) { fits = false; break; }
+            preludeStaticBuf[outLen++] = c;
+          }
+        }
+        if (fits && outLen > 0) {
+          preludeStaticBuf[outLen] = '\0';
+          preludeStaticLen = (uint32_t)outLen;
+          got = true;
+        }
       }
     }
     if (got) {
@@ -1540,32 +1557,13 @@ bool VM::resetToPrelude(TtStr* outErr) {
 }
 
 void VM::releaseHeapContents() {
-  if (heap.base) {
-    // Sweep everything to release external buffers
-    const uint32_t endHdrOff = heap.totalBytes - 4u;
-    uint32_t off = 4u;
-    while (off < endHdrOff) {
-      uint32_t hdr  = *reinterpret_cast<uint32_t*>(heap.base + off);
-      uint32_t span = hdr & ~7u;
-      if (span == 0u) break;
-      if ((hdr & 3u) == 3u) {
-        auto* obj = reinterpret_cast<ObjHeader*>(heap.base + off + 4u);
-        obj->gcFlags = 0;
-      }
-      off += span;
-    }
-    // Clear roots and runGC once so finalizeObj frees all external mallocs cleanly
-    globalsDict = kOopNil;
-    for (uint16_t i = 0; i <= classCount; i++) classById[i] = kOopNil;
-    sp = 0;
-    frameCount = 0;
-    tempRootCount = 0;
-    auto savedUiMark = host.markUiRoots;
-    host.markUiRoots = nullptr;
-    gcInhibit = false;
-    runGC();
-    host.markUiRoots = savedUiMark;
-  }
+  // All GC objects and raw slabs live inside `heap.base`, so no per-object sweep is needed!
+  globalsDict = kOopNil;
+  for (uint16_t i = 0; i <= classCount && i < kMaxClasses; i++) classById[i] = kOopNil;
+  sp            = 0;
+  frameCount    = 0;
+  tempRootCount = 0;
+  gcInhibit     = false;
   for (uint16_t i = 1; i <= symCount; i++) {
     symChars[i] = nullptr;
   }

@@ -145,6 +145,7 @@ static char   gShUrl[96]       = "http://pizga.net:1908/";
 static char   gShPass[64]      = "";  // Never stored in source code; loaded from NVS
 static bool   gTouchSpotEnabled = false;
 static int    gCornerSize      = 24;
+static bool   gNetToPc         = false;
 
 static int    gActivityMode    = LAKATOS_MODE_ACTIVE;
 static char   gAmbientApp[32]  = "ambient";
@@ -214,6 +215,7 @@ static void saveConfigToNvs() {
   prefs.putInt("demoSec", gDemoSec);
   prefs.putInt("idleSec2", gActiveIdleSec);
   prefs.putBool("kbGraf", gCal.kbGraf);
+  prefs.putBool("netToPc", gNetToPc);
   prefs.end();
 }
 
@@ -249,6 +251,7 @@ void initLakatosConfig() {
   gDemoSec         = constrain((int)prefs.getInt("demoSec", 60), 5, 3600);
   gActiveIdleSec   = constrain((int)prefs.getInt("idleSec2", 120), 0, 86400);
   gCal.kbGraf      = prefs.getBool("kbGraf", false);
+  gNetToPc         = prefs.getBool("netToPc", false);
   prefs.end();
   gTouchSpotEnabled = false;
   gActivityMode     = LAKATOS_MODE_ACTIVE;
@@ -478,6 +481,18 @@ void lakatosSetActiveIdleSec(int sec) {
 }
 
 bool lakatosWifiIsConnected() { return WiFi.status() == WL_CONNECTED; }
+
+bool lakatosGetNetToPc() { return gNetToPc; }
+
+void lakatosSetNetToPc(bool en) {
+  gNetToPc = en;
+  saveConfigToNvs();
+  gConfigNeedsRedraw = true;
+}
+
+bool lakatosNetIsAvailable() {
+  return gNetToPc || (WiFi.status() == WL_CONNECTED && gShPass[0] != '\0');
+}
 
 int64_t lakatosGetUnixTime() {
   time_t now = time(nullptr);
@@ -1752,7 +1767,7 @@ static void formatUnixSecUtc(int64_t sec, char* outBuf, size_t maxLen) {
 
 static bool probeRemoteKernelHeader(LakatosKernelHeader* outHdr, String* outStatus) {
   memset(outHdr, 0, sizeof(*outHdr));
-  if (!lakatosWifiIsConnected()) {
+  if (!lakatosNetIsAvailable()) {
     if (outStatus) *outStatus = "Wi-Fi offline";
     return false;
   }
@@ -2580,24 +2595,65 @@ static void drawConfigScreen() {
   tft.setTextColor(TFT_WHITE, serBg);
   tft.drawString(gSerialNo, 169, 109, 2);
 
-  // Row 4 (y: 136..177): [/net URL] (x: 4..198) & [/net PASS] (x: 204..316)
-  tft.fillRoundRect(4, 136, 194, 41, 5, 0x18E3);
-  tft.drawRoundRect(4, 136, 194, 41, 5, TFT_MAGENTA);
-  tft.setTextColor(TFT_MAGENTA, 0x18E3);
-  tft.drawString("/net SERVER URL:", 10, 140, 1);
-  tft.setTextColor(TFT_WHITE, 0x18E3);
-  String shortUrl = String(gShUrl);
-  if (shortUrl.length() > 28) shortUrl = shortUrl.substring(0, 28);
-  tft.drawString(shortUrl, 10, 155, 1);
+  // Row 4 (y: 136..177): [/net URL], [/net PASS], and (if Dev Mode or already ON) [/net to PC]
+  const bool showNetToPc = (isDev || gNetToPc);
+  uint16_t netFieldBorder = gNetToPc ? 0x39E7 : TFT_MAGENTA;
+  if (showNetToPc) {
+    tft.fillRoundRect(4, 136, 151, 41, 5, 0x18E3);
+    tft.drawRoundRect(4, 136, 151, 41, 5, netFieldBorder);
+    tft.setTextColor(gNetToPc ? TFT_LIGHTGREY : TFT_MAGENTA, 0x18E3);
+    tft.drawString("/net SERVER URL:", 10, 140, 1);
+    tft.setTextColor(gNetToPc ? TFT_LIGHTGREY : TFT_WHITE, 0x18E3);
+    String shortUrl = gNetToPc ? String("(routed to USB PC)") : String(gShUrl);
+    if (shortUrl.length() > 23) shortUrl = shortUrl.substring(0, 23);
+    tft.drawString(shortUrl, 10, 155, 1);
 
-  tft.fillRoundRect(204, 136, 112, 41, 5, 0x18E3);
-  tft.drawRoundRect(204, 136, 112, 41, 5, TFT_MAGENTA);
-  tft.setTextColor(TFT_MAGENTA, 0x18E3);
-  tft.drawString("/net PASSWORD:", 210, 140, 1);
-  tft.setTextColor(gShPass[0] ? TFT_GREEN : TFT_ORANGE, 0x18E3);
-  String shortPass = gShPass[0] ? String(gShPass) : String("(NOT SET)");
-  if (shortPass.length() > 17) shortPass = shortPass.substring(0, 17);
-  tft.drawString(shortPass, 210, 155, 1);
+    tft.fillRoundRect(159, 136, 78, 41, 5, 0x18E3);
+    tft.drawRoundRect(159, 136, 78, 41, 5, netFieldBorder);
+    tft.setTextColor(gNetToPc ? TFT_LIGHTGREY : TFT_MAGENTA, 0x18E3);
+    tft.drawString("/net PASS:", 164, 140, 1);
+    tft.setTextColor(gShPass[0] ? TFT_GREEN : TFT_ORANGE, 0x18E3);
+    String shortPass = gShPass[0] ? String(gShPass) : String("(NONE)");
+    if (shortPass.length() > 11) shortPass = shortPass.substring(0, 11);
+    tft.drawString(shortPass, 164, 155, 1);
+
+    uint16_t pcBg     = gNetToPc ? 0x1A26 : 0x18E3;
+    uint16_t pcBorder = gNetToPc ? TFT_GREEN : TFT_MAGENTA;
+    tft.fillRoundRect(241, 136, 75, 41, 5, pcBg);
+    tft.drawRoundRect(241, 136, 75, 41, 5, pcBorder);
+    tft.setTextDatum(TC_DATUM);
+    tft.setTextColor(gNetToPc ? TFT_YELLOW : TFT_LIGHTGREY, pcBg);
+    tft.drawString("/net to PC", 278, 141, 1);
+    tft.fillRect(250, 156, 14, 14, gNetToPc ? TFT_DARKGREEN : TFT_BLACK);
+    tft.drawRect(250, 156, 14, 14, TFT_WHITE);
+    if (gNetToPc) {
+      tft.drawLine(252, 163, 255, 167, TFT_YELLOW);
+      tft.drawLine(255, 167, 261, 158, TFT_YELLOW);
+      tft.drawLine(252, 164, 255, 168, TFT_YELLOW);
+      tft.drawLine(255, 168, 261, 159, TFT_YELLOW);
+    }
+    tft.setTextDatum(ML_DATUM);
+    tft.setTextColor(gNetToPc ? TFT_YELLOW : TFT_LIGHTGREY, pcBg);
+    tft.drawString(gNetToPc ? "ON" : "OFF", 270, 163, 2);
+  } else {
+    tft.fillRoundRect(4, 136, 194, 41, 5, 0x18E3);
+    tft.drawRoundRect(4, 136, 194, 41, 5, TFT_MAGENTA);
+    tft.setTextColor(TFT_MAGENTA, 0x18E3);
+    tft.drawString("/net SERVER URL:", 10, 140, 1);
+    tft.setTextColor(TFT_WHITE, 0x18E3);
+    String shortUrl = String(gShUrl);
+    if (shortUrl.length() > 28) shortUrl = shortUrl.substring(0, 28);
+    tft.drawString(shortUrl, 10, 155, 1);
+
+    tft.fillRoundRect(204, 136, 112, 41, 5, 0x18E3);
+    tft.drawRoundRect(204, 136, 112, 41, 5, TFT_MAGENTA);
+    tft.setTextColor(TFT_MAGENTA, 0x18E3);
+    tft.drawString("/net PASSWORD:", 210, 140, 1);
+    tft.setTextColor(gShPass[0] ? TFT_GREEN : TFT_ORANGE, 0x18E3);
+    String shortPass = gShPass[0] ? String(gShPass) : String("(NOT SET)");
+    if (shortPass.length() > 17) shortPass = shortPass.substring(0, 17);
+    tft.drawString(shortPass, 210, 155, 1);
+  }
 
   // Row 5 (y: 180..236): [AIRPORT] (x: 4..104), [WI-FI] (x: 109..210), [DEV/CALIBRATE] (x: 215..316)
   tft.fillRoundRect(4, 180, 100, 56, 6, 0x18E3);
@@ -2737,12 +2793,13 @@ void runLakatosConfigScreen(bool startInCalibration) {
             drawConfigScreen();
           }
         } else if (t.y >= 136 && t.y <= 177) {
-          if (t.x < 200) {
+          bool showNetToPc = (lakatosGetDeveloperMode() || gNetToPc);
+          if (t.x < (showNetToPc ? 157 : 200)) {
             lakatosDevLogf("Button: CONFIG -> /net URL (%d,%d)", t.x, t.y);
             if (lakatosPromptKeyboard("SUPERHIGHWAY URL", gShUrl, sizeof(gShUrl), false) == 1) {
               saveConfigToNvs();
             }
-          } else {
+          } else if (!showNetToPc || t.x < 239) {
             lakatosDevLogf("Button: CONFIG -> /net PASSWORD (%d,%d)", t.x, t.y);
             char passBuf[sizeof(gShPass)] = "";
             if (lakatosPromptKeyboard("/net PASSWORD", passBuf, sizeof(passBuf), false) == 1) {
@@ -2750,6 +2807,10 @@ void runLakatosConfigScreen(bool startInCalibration) {
               gShPass[sizeof(gShPass) - 1] = '\0';
               saveConfigToNvs();
             }
+          } else {
+            lakatosSetNetToPc(!gNetToPc);
+            lakatosConsumeConfigRedraw();
+            lakatosDevLogf("Button: CONFIG -> /net to PC=%s (%d,%d)", gNetToPc ? "ON" : "OFF", t.x, t.y);
           }
           drawConfigScreen();
         } else if (t.y >= 180) {

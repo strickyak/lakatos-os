@@ -178,6 +178,46 @@ int* __errno(void) {
   return &g_dummy_errno;
 }
 
+float strtof(const char* nptr, char** endptr) {
+  const char* p = nptr;
+  while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+  float sign = 1.0f;
+  if (*p == '-') { sign = -1.0f; p++; }
+  else if (*p == '+') { p++; }
+
+  float val = 0.0f;
+  while (*p >= '0' && *p <= '9') {
+    val = val * 10.0f + (float)(*p - '0');
+    p++;
+  }
+  if (*p == '.') {
+    p++;
+    float place = 0.1f;
+    while (*p >= '0' && *p <= '9') {
+      val += (float)(*p - '0') * place;
+      place *= 0.1f;
+      p++;
+    }
+  }
+  if (*p == 'e' || *p == 'E') {
+    p++;
+    int expSign = 1;
+    if (*p == '-') { expSign = -1; p++; }
+    else if (*p == '+') { p++; }
+    int expVal = 0;
+    while (*p >= '0' && *p <= '9') {
+      expVal = expVal * 10 + (*p - '0');
+      p++;
+    }
+    float factor = 1.0f;
+    for (int i = 0; i < expVal; i++) factor *= 10.0f;
+    if (expSign < 0) val /= factor;
+    else val *= factor;
+  }
+  if (endptr) *endptr = (char*)p;
+  return val * sign;
+}
+
 double strtod(const char* nptr, char** endptr) {
   const char* p = nptr;
   while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
@@ -489,7 +529,7 @@ def main():
         ("radio", os.path.join(REPO_DIR, "apps", "radio", "radio.cpp"), [f"-I{helix_inc}"]),
         ("ham", os.path.join(REPO_DIR, "apps", "ham", "ham.cpp"), []),
         ("smallertalk", st_srcs, [f"-I{st_dir}", f"-DUSE_TERSETALK={use_tt}"]),
-        ("tersetalk", tt_srcs, [f"-I{tt_dir}", f"-DUSE_TERSETALK={use_tt}"]),
+        ("tersetalk", tt_srcs, [f"-I{tt_dir}", f"-DUSE_TERSETALK={use_tt}", "-fsingle-precision-constant"]),
         ("ambient", os.path.join(REPO_DIR, "apps", "ambient", "ambient.cpp"), []),
     ]
     build_native_bin(heads, [helix_lib], req_kernel_sec=args.req)

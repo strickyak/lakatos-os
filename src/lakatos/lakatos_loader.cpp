@@ -1106,7 +1106,7 @@ static bool resolveNativeBinHeader(const char* binName, char* outPath, size_t ou
   }
 
   // Priority 2: /net/apps/<binName>
-  if (lakatosWifiIsConnected() && strlen(lakatosGetSuperhighwayPassword()) > 0) {
+  if (lakatosNetIsAvailable()) {
     snprintf(outPath, outPathCap, "/net/apps/%s", binName);
     if (lakatosFsRead(outPath, 0, outHdr, sizeof(*outHdr)) == (int32_t)sizeof(*outHdr) &&
         outHdr->magic == LAKATOS_APP_MAGIC) {
@@ -1159,7 +1159,7 @@ static bool resolveSubAppHeader(const char* nameOrPath, char* outPath, size_t ou
   }
 
   // Priority 2: /net/subapps/<fileName>
-  if (lakatosWifiIsConnected() && strlen(lakatosGetSuperhighwayPassword()) > 0) {
+  if (lakatosNetIsAvailable()) {
     snprintf(outPath, outPathCap, "/net/subapps/%s", fileName);
     if (lakatosFsRead(outPath, 0, outHdr, sizeof(*outHdr)) == (int32_t)sizeof(*outHdr) &&
         outHdr->magic == LAKATOS_APP_MAGIC) {

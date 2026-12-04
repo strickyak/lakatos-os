@@ -4,7 +4,7 @@
 
 namespace tt {
 
-CompiledCode* compileMethod(VM& vm, ObjCls* onCls, uint32_t methNameSym,
-                            const char* src, size_t srcLen);
+CompiledCode* compileMethod(VM& vm, ObjCls* onCls, bool isClassSide,
+                            uint32_t methNameSym, const char* src, size_t srcLen);
 
 }  // namespace tt

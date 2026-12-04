@@ -124,6 +124,9 @@ bool        lakatosFormatLocalTime(char* buf, size_t len, const char* fmt);
 int64_t     lakatosGetUnixTime();
 int64_t     lakatosGetKernelVersionSec();
 bool        lakatosWifiIsConnected();
+bool        lakatosGetNetToPc();
+void        lakatosSetNetToPc(bool en);
+bool        lakatosNetIsAvailable();
 
 // Opens a modal stylus keyboard; returns 1 on Enter, 0 on Cancel/Hide, -1 on ^C
 int lakatosPromptKeyboard(const char* title, char* buf, size_t maxLen,

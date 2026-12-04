@@ -497,11 +497,14 @@ static Oop primBmpNew(VM& vm, Oop, const Oop* args, uint8_t) {
   if (!b) return kOopNil;
   b->wid = (uint16_t)w;
   b->hei = (uint16_t)h;
+  b->pixels  = nullptr;
+  b->palette = nullptr;
+  Oop bOop = oopFromObj(&b->hdr);
+  TempRootGuard rg(vm, bOop);
   b->pixels = (uint8_t*)vm.allocExternal((size_t)w * h);
   if (!b->pixels) return kOopNil;
   memset(b->pixels, 0, (size_t)w * h);
-  b->palette = nullptr;
-  return oopFromObj(&b->hdr);
+  return bOop;
 }
 static Oop primBmpWid(VM& vm, Oop rcvr, const Oop*, uint8_t) {
   ObjBmp* b = reqBmp(vm, rcvr);
@@ -646,58 +649,91 @@ Oop makeScreenPen(VM& vm, int16_t vpX, int16_t vpY, int16_t vpW, int16_t vpH) {
   return oopFromObj(&p->hdr);
 }
 
-void installPenPrimitives(VM& vm, const LakatosApi* os, WindowManager* wm) {
+static const PrimEntry kPenPrims[] = {
+  {CLS_PEN, 0, 0, "wid",          primPenWid},
+  {CLS_PEN, 0, 0, "hei",          primPenHei},
+  {CLS_PEN, 0, 0, "size",         primPenSize},
+  {CLS_PEN, 0, 0, "clear",        primPenClear},
+  {CLS_PEN, 0, 0, "clear:",       primPenClearCol},
+  {CLS_PEN, 0, 0, "color:",       primPenColor},
+  {CLS_PEN, 0, 0, "rgb:",         primPenRgb},
+  {CLS_PEN, 0, 0, "hsv:",         primPenHsv},
+  {CLS_PEN, 0, 0, "pal:",         primPenPal},
+  {CLS_PEN, 0, 0, "dot:",         primPenDot},
+  {CLS_PEN, 0, 0, "pix:y:",       primPenPixXY},
+  {CLS_PEN, 0, 0, "line:to:",     primPenLineTo},
+  {CLS_PEN, 0, 0, "box:size:",    primPenBoxSize},
+  {CLS_PEN, 0, 0, "rect:size:",   primPenRectSize},
+  {CLS_PEN, 0, 0, "circ:r:",      primPenCircR},
+  {CLS_PEN, 0, 0, "disc:r:",      primPenDiscR},
+  {CLS_PEN, 0, 0, "text:at:",     primPenTextAt},
+  {CLS_PEN, 0, 0, "at:text:",     primPenAtText},
+  {CLS_PEN, 0, 0, "blit:",        primPenBlit},
+  {CLS_PEN, 0, 0, "blit:at:",     primPenBlit},
+  {CLS_PEN, 0, 0, "world:to:",    primPenWorldTo},
+  {CLS_PEN, 0, 0, "screenCoords", primPenScreenCoords},
+  {CLS_PEN, 0, 0, "wdot:",        primPenWDot},
+  {CLS_PEN, 0, 0, "wline:to:",    primPenWLineTo},
+  {CLS_PEN, 0, 0, "home",         primPenHome},
+  {CLS_PEN, 0, 0, "go:",          primPenGo},
+  {CLS_PEN, 0, 0, "fd:",          primPenGo},
+  {CLS_PEN, 0, 0, "turn:",        primPenTurn},
+  {CLS_PEN, 0, 0, "head:",        primPenHead},
+  {CLS_PEN, 0, 0, "goto:",        primPenGoto},
+  {CLS_PEN, 0, 0, "jump:",        primPenJump},
+  {CLS_PEN, 0, 0, "down",         primPenDown},
+  {CLS_PEN, 0, 0, "pd",           primPenDown},
+  {CLS_PEN, 0, 0, "upPen",        primPenUp},
+  {CLS_PEN, 0, 0, "pu",           primPenUp},
+  {CLS_PEN, 0, 0, "pos",          primPenPos},
+
+  {CLS_BMP, 1, 0, "new:h:",       primBmpNew},
+  {CLS_BMP, 0, 0, "wid",          primBmpWid},
+  {CLS_BMP, 0, 0, "hei",          primBmpHei},
+  {CLS_BMP, 0, 0, "at:y:",        primBmpAtY},
+  {CLS_BMP, 0, 0, "at:y:put:",    primBmpAtYPut},
+  {CLS_BMP, 0, 0, "pen",          primBmpPen},
+
+  {CLS_WIN, 1, 0, "open:title:size:", primWinOpen},
+  {CLS_WIN, 1, 0, "prompt:init:",     primWinPrompt},
+  {CLS_WIN, 1, 0, "banner:",          primWinBanner},
+  {CLS_WIN, 0, 0, "close",            primWinClose},
+  {CLS_WIN, 0, 0, "redraw",           primWinRedraw},
+  {CLS_WIN, 0, 0, "dirty",            primWinRedraw},
+  {CLS_WIN, 0, 0, "animate:",         primWinAnimate},
+  {CLS_WIN, 0, 0, "every:",           primWinAnimate},
+  {CLS_WIN, 0, 0, "title:",           primWinTitle},
+};
+
+void initPenContext(const LakatosApi* os, WindowManager* wm) {
   gOs = os;
   gWm = wm;
+}
 
-  vm.addPrim(CLS_PEN, "wid",          "",    primPenWid);
-  vm.addPrim(CLS_PEN, "hei",          "",    primPenHei);
-  vm.addPrim(CLS_PEN, "size",         "",    primPenSize);
-  vm.addPrim(CLS_PEN, "clear",        "",    primPenClear);
-  vm.addPrim(CLS_PEN, "clear:",       "",    primPenClearCol);
-  vm.addPrim(CLS_PEN, "color:",       "",    primPenColor);
-  vm.addPrim(CLS_PEN, "rgb:",         "",    primPenRgb);
-  vm.addPrim(CLS_PEN, "hsv:",         "",    primPenHsv);
-  vm.addPrim(CLS_PEN, "pal:",         "",    primPenPal);
-  vm.addPrim(CLS_PEN, "dot:",         "",    primPenDot);
-  vm.addPrim(CLS_PEN, "pix:y:",       "",    primPenPixXY);
-  vm.addPrim(CLS_PEN, "line:to:",     "",    primPenLineTo);
-  vm.addPrim(CLS_PEN, "box:size:",    "",    primPenBoxSize);
-  vm.addPrim(CLS_PEN, "rect:size:",   "",    primPenRectSize);
-  vm.addPrim(CLS_PEN, "circ:r:",      "",    primPenCircR);
-  vm.addPrim(CLS_PEN, "disc:r:",      "",    primPenDiscR);
-  vm.addPrim(CLS_PEN, "text:at:",     "",    primPenTextAt);
-  vm.addPrim(CLS_PEN, "at:text:",     "",    primPenAtText);
-  vm.addPrim(CLS_PEN, "blit:",        "",    primPenBlit);
-  vm.addPrim(CLS_PEN, "blit:at:",     "",    primPenBlit);
-  vm.addPrim(CLS_PEN, "world:to:",    "",    primPenWorldTo);
-  vm.addPrim(CLS_PEN, "screenCoords", "",    primPenScreenCoords);
-  vm.addPrim(CLS_PEN, "wdot:",        "",    primPenWDot);
-  vm.addPrim(CLS_PEN, "wline:to:",    "",    primPenWLineTo);
-  vm.addPrim(CLS_PEN, "home",         "",    primPenHome);
-  vm.addPrim(CLS_PEN, "go:",          "fd:", primPenGo);
-  vm.addPrim(CLS_PEN, "turn:",        "",    primPenTurn);
-  vm.addPrim(CLS_PEN, "head:",        "",    primPenHead);
-  vm.addPrim(CLS_PEN, "goto:",        "",    primPenGoto);
-  vm.addPrim(CLS_PEN, "jump:",        "",    primPenJump);
-  vm.addPrim(CLS_PEN, "down",         "pd",  primPenDown);
-  vm.addPrim(CLS_PEN, "upPen",        "pu",  primPenUp);
-  vm.addPrim(CLS_PEN, "pos",          "",    primPenPos);
+PrimFn findPenPrim(uint16_t clsId, bool isClassSide, const char* selector) {
+  uint8_t wantSide = isClassSide ? 1u : 0u;
+  for (size_t i = 0; i < sizeof(kPenPrims) / sizeof(kPenPrims[0]); i++) {
+    const PrimEntry& e = kPenPrims[i];
+    if (e.clsId == clsId && e.isClassSide == wantSide && tt_strcasecmp(e.name, selector) == 0) {
+      return e.fn;
+    }
+  }
+  return nullptr;
+}
 
-  vm.addPrim(CLS_BMP_CLS, "new:h:",   "",    primBmpNew);
-  vm.addPrim(CLS_BMP, "wid",          "",    primBmpWid);
-  vm.addPrim(CLS_BMP, "hei",          "",    primBmpHei);
-  vm.addPrim(CLS_BMP, "at:y:",        "",    primBmpAtY);
-  vm.addPrim(CLS_BMP, "at:y:put:",    "",    primBmpAtYPut);
-  vm.addPrim(CLS_BMP, "pen",          "",    primBmpPen);
-
-  vm.addPrim(CLS_WIN_CLS, "open:title:size:", "", primWinOpen);
-  vm.addPrim(CLS_WIN_CLS, "prompt:init:",     "", primWinPrompt);
-  vm.addPrim(CLS_WIN_CLS, "banner:",          "", primWinBanner);
-  vm.addPrim(CLS_WIN, "close",        "",      primWinClose);
-  vm.addPrim(CLS_WIN, "redraw",       "dirty", primWinRedraw);
-  vm.addPrim(CLS_WIN, "animate:",     "every:", primWinAnimate);
-  vm.addPrim(CLS_WIN, "title:",       "",      primWinTitle);
+void collectPenPrims(uint16_t clsId, bool isClassSide, VM& vm, TtVec<Oop>& ioKeys) {
+  uint8_t wantSide = isClassSide ? 1u : 0u;
+  for (size_t i = 0; i < sizeof(kPenPrims) / sizeof(kPenPrims[0]); i++) {
+    const PrimEntry& e = kPenPrims[i];
+    if (e.clsId == clsId && e.isClassSide == wantSide) {
+      Oop sym = makeSym(vm.internSym(e.name));
+      bool dup = false;
+      for (size_t k = 0; k < ioKeys.size(); k++) {
+        if (ioKeys[k] == sym) { dup = true; break; }
+      }
+      if (!dup) ioKeys.push_back(sym);
+    }
+  }
 }
 
 }  // namespace tt

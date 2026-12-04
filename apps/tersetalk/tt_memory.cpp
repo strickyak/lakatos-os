@@ -1,6 +1,5 @@
 #include "tt_vm.h"
 
-#include <cctype>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -67,7 +66,7 @@ TempRootGuard::~TempRootGuard() {
 }
 
 // ---------------------------------------------------------------------------
-// HeapArena Implementation
+// HeapArena Implementation (Self-Contained: Both GC Objects & Raw Buffers)
 // ---------------------------------------------------------------------------
 bool HeapArena::init(uint32_t arenaBytes) {
   arenaBytes = alignUp8(arenaBytes);
@@ -81,7 +80,7 @@ bool HeapArena::init(uint32_t arenaBytes) {
   if (!base) return false;
 #endif
   memset(base, 0, arenaBytes);
-  totalBytes    = arenaBytes;
+  totalBytes = arenaBytes;
   resetInPlace();
   return true;
 }
@@ -95,10 +94,8 @@ void HeapArena::resetInPlace() {
   gcCount       = 0;
   searchCursor  = 4u;
 
-  // Initial single free block at hdrOff = 4 (payload at 8), spanning totalBytes - 8
   uint32_t initSpan = totalBytes - 8u;
   *reinterpret_cast<uint32_t*>(base + 4u) = initSpan;
-  // End sentinel at totalBytes - 4
   *reinterpret_cast<uint32_t*>(base + totalBytes - 4u) = BLK_USED;
 
   gArenaBase = base;
@@ -106,16 +103,15 @@ void HeapArena::resetInPlace() {
 
 void HeapArena::destroy() {
   if (base) {
+    if (gArenaBase == base) gArenaBase = nullptr;
     free(base);
     base = nullptr;
-  }
-  if (gArenaBase == base) {
-    gArenaBase = nullptr;
   }
   totalBytes = usedBytes = externalBytes = 0;
 }
 
 void* HeapArena::allocRaw(uint32_t payloadBytes, bool isGcObj) {
+  if (!base) return nullptr;
   uint32_t neededSpan = alignUp8(payloadBytes + 4u);
   if (neededSpan < 16u) neededSpan = 16u;
 
@@ -123,7 +119,6 @@ void* HeapArena::allocRaw(uint32_t payloadBytes, bool isGcObj) {
   uint32_t startOff = searchCursor;
   if (startOff < 4u || startOff >= endHdrOff) startOff = 4u;
 
-  // Two-phase next-fit scan: [startOff .. endHdrOff) then [4 .. startOff)
   for (int pass = 0; pass < 2; pass++) {
     uint32_t off   = (pass == 0) ? startOff : 4u;
     uint32_t limit = (pass == 0) ? endHdrOff : startOff;
@@ -133,21 +128,21 @@ void* HeapArena::allocRaw(uint32_t payloadBytes, bool isGcObj) {
       if (span == 0u) break;
       if (!(hdr & BLK_USED) && span >= neededSpan) {
         uint32_t flags = BLK_USED | (isGcObj ? BLK_GCOBJ : 0u);
+        uint32_t actualSpan = span;
         if (span >= neededSpan + 16u) {
-          // Split block
+          actualSpan = neededSpan;
           *reinterpret_cast<uint32_t*>(base + off) = neededSpan | flags;
           uint32_t remOff  = off + neededSpan;
           uint32_t remSpan = span - neededSpan;
           *reinterpret_cast<uint32_t*>(base + remOff) = remSpan;
           searchCursor = remOff;
-          usedBytes += neededSpan;
         } else {
           *reinterpret_cast<uint32_t*>(base + off) = span | flags;
           searchCursor = (off + span < endHdrOff) ? (off + span) : 4u;
-          usedBytes += span;
         }
+        usedBytes += actualSpan;
         void* payload = base + off + 4u;
-        memset(payload, 0, (span >= neededSpan + 16u ? neededSpan : span) - 4u);
+        memset(payload, 0, actualSpan - 4u);
         return payload;
       }
       off += span;
@@ -156,41 +151,49 @@ void* HeapArena::allocRaw(uint32_t payloadBytes, bool isGcObj) {
   return nullptr;
 }
 
+uint32_t HeapArena::rawPayloadCap(const void* payloadPtr) const {
+  if (!base || !payloadPtr) return 0;
+  const uint8_t* p = static_cast<const uint8_t*>(payloadPtr);
+  if (p < base + 8u || p >= base + totalBytes - 4u) return 0;
+  uint32_t hdr  = *reinterpret_cast<const uint32_t*>(p - 4u);
+  uint32_t span = hdr & BLK_MASK;
+  return (span > 4u) ? (span - 4u) : 0u;
+}
+
+void HeapArena::freeRaw(void* payloadPtr) {
+  if (!base || !payloadPtr) return;
+  uint8_t* p = static_cast<uint8_t*>(payloadPtr);
+  if (p < base + 8u || p >= base + totalBytes - 4u) return;
+  uint32_t off  = static_cast<uint32_t>((p - 4u) - base);
+  uint32_t hdr  = *reinterpret_cast<uint32_t*>(base + off);
+  if (!(hdr & BLK_USED)) return;
+  uint32_t origSpan = hdr & BLK_MASK;
+  uint32_t mergedSpan = origSpan;
+
+  uint32_t nextOff = off + origSpan;
+  if (nextOff < totalBytes - 4u) {
+    uint32_t nextHdr = *reinterpret_cast<uint32_t*>(base + nextOff);
+    if (!(nextHdr & BLK_USED)) {
+      mergedSpan += (nextHdr & BLK_MASK);
+      if (searchCursor == nextOff) searchCursor = off;
+    }
+  }
+  *reinterpret_cast<uint32_t*>(base + off) = mergedSpan;
+  if (usedBytes >= origSpan) usedBytes -= origSpan;
+  else usedBytes = 0;
+  if (off < searchCursor) searchCursor = off;
+}
+
 void freeCompiledCode(CompiledCode* cc, HeapArena& arena) {
   if (!cc) return;
-  if (cc->code) {
-    size_t b = cc->codeLen * sizeof(uint32_t);
-    free(cc->code);
-    if (arena.externalBytes >= b) arena.externalBytes -= static_cast<uint32_t>(b);
-  }
-  if (cc->consts) {
-    size_t b = cc->constCount * sizeof(Oop);
-    free(cc->consts);
-    if (arena.externalBytes >= b) arena.externalBytes -= static_cast<uint32_t>(b);
-  }
-  if (cc->sendSites) {
-    size_t b = cc->sendSiteCount * sizeof(SendSite);
-    free(cc->sendSites);
-    if (arena.externalBytes >= b) arena.externalBytes -= static_cast<uint32_t>(b);
-  }
-  if (cc->blkParams) {
-    size_t b = cc->blkParamCount * sizeof(BlkParam);
-    free(cc->blkParams);
-    if (arena.externalBytes >= b) arena.externalBytes -= static_cast<uint32_t>(b);
-  }
-  free(cc);
-  if (arena.externalBytes >= sizeof(CompiledCode)) {
-    arena.externalBytes -= sizeof(CompiledCode);
-  }
+  uint32_t b = cc->slabBytes;
+  arena.freeRaw(cc);
+  if (arena.externalBytes >= b) arena.externalBytes -= b;
+  else arena.externalBytes = 0;
 }
 
 static void finalizeObj(VM& vm, ObjHeader* hdr) {
   switch (static_cast<ObjFormat>(hdr->format)) {
-    case OBJ_BUF: {
-      auto* b = reinterpret_cast<ObjBuf*>(hdr);
-      if (b->data) vm.freeExternal(b->data, b->cap);
-      break;
-    }
     case OBJ_LIST: {
       auto* l = reinterpret_cast<ObjList*>(hdr);
       if (l->items) vm.freeExternal(l->items, l->cap * sizeof(Oop));
@@ -234,19 +237,20 @@ static void finalizeObj(VM& vm, ObjHeader* hdr) {
 }
 
 // ---------------------------------------------------------------------------
-// VM External Allocation & Garbage Collector
+// VM Arena-Backed Raw Allocation & Garbage Collector (Zero Runtime malloc)
 // ---------------------------------------------------------------------------
 void* VM::allocExternal(size_t bytes) {
   if (bytes == 0) return nullptr;
-  if (!gcInhibit && heap.externalBytes + bytes > heap.totalBytes) {
+  if (!gcInhibit && heap.usedBytes + bytes + 16u > heap.gcThreshold) {
     runGC();
   }
-  void* p = malloc(bytes);
+  void* p = heap.allocRaw(static_cast<uint32_t>(bytes), false);
   if (!p) {
     runGC();
-    p = malloc(bytes);
+    p = heap.allocRaw(static_cast<uint32_t>(bytes), false);
     if (!p) {
-      fail("Out of external memory (%u bytes)", static_cast<unsigned>(bytes));
+      fail("Out of TerseTalk arena memory (%uB, used=%u/%u)",
+           static_cast<unsigned>(bytes), heap.usedBytes, heap.totalBytes);
       return nullptr;
     }
   }
@@ -260,26 +264,25 @@ void* VM::reallocExternal(void* ptr, size_t oldBytes, size_t newBytes) {
     return nullptr;
   }
   if (!ptr) return allocExternal(newBytes);
-  void* p = realloc(ptr, newBytes);
-  if (!p) {
-    runGC();
-    p = realloc(ptr, newBytes);
-    if (!p) {
-      fail("Out of external memory on realloc (%u bytes)", static_cast<unsigned>(newBytes));
-      return nullptr;
+  if (newBytes <= heap.rawPayloadCap(ptr)) {
+    if (newBytes >= oldBytes) {
+      heap.externalBytes += static_cast<uint32_t>(newBytes - oldBytes);
+    } else if (heap.externalBytes >= (oldBytes - newBytes)) {
+      heap.externalBytes -= static_cast<uint32_t>(oldBytes - newBytes);
     }
+    return ptr;
   }
-  if (newBytes >= oldBytes) {
-    heap.externalBytes += static_cast<uint32_t>(newBytes - oldBytes);
-  } else if (heap.externalBytes >= (oldBytes - newBytes)) {
-    heap.externalBytes -= static_cast<uint32_t>(oldBytes - newBytes);
-  }
-  return p;
+  void* fresh = allocExternal(newBytes);
+  if (!fresh) return nullptr;
+  size_t copyLen = (oldBytes < newBytes) ? oldBytes : newBytes;
+  if (copyLen > 0) memcpy(fresh, ptr, copyLen);
+  freeExternal(ptr, oldBytes);
+  return fresh;
 }
 
 void VM::freeExternal(void* ptr, size_t bytes) {
   if (!ptr) return;
-  free(ptr);
+  heap.freeRaw(ptr);
   if (heap.externalBytes >= bytes) {
     heap.externalBytes -= static_cast<uint32_t>(bytes);
   } else {
@@ -288,8 +291,7 @@ void VM::freeExternal(void* ptr, size_t bytes) {
 }
 
 ObjHeader* VM::allocObj(uint16_t clsId, ObjFormat fmt, uint32_t hdrSizeField, size_t totalStructBytes) {
-  if (!gcInhibit && (heap.usedBytes + totalStructBytes + 16u > heap.gcThreshold ||
-                     heap.externalBytes > heap.totalBytes)) {
+  if (!gcInhibit && heap.usedBytes + totalStructBytes + 16u > heap.gcThreshold) {
     runGC();
   }
   void* mem = heap.allocRaw(static_cast<uint32_t>(totalStructBytes), true);
@@ -309,28 +311,33 @@ ObjHeader* VM::allocObj(uint16_t clsId, ObjFormat fmt, uint32_t hdrSizeField, si
   return hdr;
 }
 
+static void markOopRecursiveFallback(VM& vm, ObjHeader* cur);
+
 void VM::markOop(Oop v) {
-  if (!isObj(v)) return;
+  if (!isObj(v) || !heap.base) return;
   ObjHeader* root = objFromOop(v);
   if (!root || (root->gcFlags & GC_MARKED)) return;
 
-  TtVec<ObjHeader*> work;
-  work.reserve(256);
+  size_t wSp = 0;
   root->gcFlags |= GC_MARKED;
-  work.push_back(root);
+  gcWorklist[wSp++] = static_cast<uint16_t>((reinterpret_cast<uint8_t*>(root) - heap.base) >> 3);
 
   auto pushOop = [&](Oop child) {
     if (!isObj(child)) return;
     ObjHeader* ch = objFromOop(child);
     if (ch && !(ch->gcFlags & GC_MARKED)) {
       ch->gcFlags |= GC_MARKED;
-      work.push_back(ch);
+      if (wSp < kGcWorklistCap) {
+        gcWorklist[wSp++] = static_cast<uint16_t>((reinterpret_cast<uint8_t*>(ch) - heap.base) >> 3);
+      } else {
+        markOopRecursiveFallback(*this, ch);
+      }
     }
   };
 
-  while (!work.empty()) {
-    ObjHeader* cur = work.back();
-    work.pop_back();
+  while (wSp > 0) {
+    uint16_t off8 = gcWorklist[--wSp];
+    ObjHeader* cur = reinterpret_cast<ObjHeader*>(heap.base + (static_cast<uint32_t>(off8) << 3));
 
     switch (static_cast<ObjFormat>(cur->format)) {
       case OBJ_SLOTS: {
@@ -345,11 +352,13 @@ void VM::markOop(Oop v) {
       }
       case OBJ_DICT: {
         auto* d = reinterpret_cast<ObjDict*>(cur);
-        for (uint32_t i = 0; i < d->cap; i++) {
-          Oop k = d->entries[i].key;
-          if (k != kOopNull && k != kOopSuper) {
-            pushOop(k);
-            pushOop(d->entries[i].val);
+        if (d->entries) {
+          for (uint32_t i = 0; i < d->cap; i++) {
+            Oop k = d->entries[i].key;
+            if (k != kOopNull && k != kOopSuper) {
+              pushOop(k);
+              pushOop(d->entries[i].val);
+            }
           }
         }
         break;
@@ -357,11 +366,11 @@ void VM::markOop(Oop v) {
       case OBJ_CLS: {
         auto* c = reinterpret_cast<ObjCls*>(cur);
         pushOop(c->nameStr);
-        pushOop(c->methDict);
+        pushOop(c->instMethDict);
+        pushOop(c->clsMethDict);
         pushOop(c->myVarsList);
         pushOop(c->subsList);
         pushOop(c->savedInstsDict);
-        // Note: `c->lruCache` is a WEAK cache (cleared below in runGC if unmarked!)
         break;
       }
       case OBJ_METH: {
@@ -408,6 +417,17 @@ void VM::markOop(Oop v) {
   }
 }
 
+static void markOopRecursiveFallback(VM& vm, ObjHeader* cur) {
+  if (!cur) return;
+  if (cur->format == OBJ_SLOTS) {
+    auto* s = reinterpret_cast<ObjSlots*>(cur);
+    for (uint32_t i = 0; i < cur->size; i++) vm.markOop(s->slots[i]);
+  } else if (cur->format == OBJ_LIST) {
+    auto* l = reinterpret_cast<ObjList*>(cur);
+    for (uint32_t i = 0; i < l->len; i++) vm.markOop(l->items[i]);
+  }
+}
+
 void VM::runGC() {
   if (gcInhibit || !heap.base) return;
   heap.gcCount++;
@@ -449,33 +469,39 @@ void VM::runGC() {
     }
   }
 
-  // 2. Single-pass linear Sweep + Backward Coalesce
   const uint32_t endHdrOff = heap.totalBytes - 4u;
+
+  // 2a. Finalize all dead GC objects first so their owned !BLK_GCOBJ buffers
+  //     (even at lower arena offsets) are marked free before coalescing.
   uint32_t off = 4u;
+  while (off < endHdrOff) {
+    uint32_t hdr  = *reinterpret_cast<uint32_t*>(heap.base + off);
+    uint32_t span = hdr & BLK_MASK;
+    if (span == 0u) break;
+    if ((hdr & (BLK_USED | BLK_GCOBJ)) == (BLK_USED | BLK_GCOBJ)) {
+      auto* obj = reinterpret_cast<ObjHeader*>(heap.base + off + 4u);
+      if (!(obj->gcFlags & GC_MARKED)) {
+        finalizeObj(*this, obj);
+        *reinterpret_cast<uint32_t*>(heap.base + off) = span;
+      }
+    }
+    off += span;
+  }
+
+  // 2b. Linear sweep + full free-block coalescing
+  off = 4u;
   uint32_t prevFreeOff = 0u;
   uint32_t newUsedBytes = 0u;
-
   while (off < endHdrOff) {
     uint32_t hdr  = *reinterpret_cast<uint32_t*>(heap.base + off);
     uint32_t span = hdr & BLK_MASK;
     if (span == 0u) break;
 
-    bool isLive = false;
     if (hdr & BLK_USED) {
       if (hdr & BLK_GCOBJ) {
         auto* obj = reinterpret_cast<ObjHeader*>(heap.base + off + 4u);
-        if (obj->gcFlags & GC_MARKED) {
-          obj->gcFlags &= ~GC_MARKED;
-          isLive = true;
-        } else {
-          finalizeObj(*this, obj);
-        }
-      } else {
-        isLive = true;
+        obj->gcFlags &= ~GC_MARKED;
       }
-    }
-
-    if (isLive) {
       prevFreeOff = 0u;
       newUsedBytes += span;
     } else {
@@ -560,6 +586,7 @@ Oop VM::makeFloatChecked(float f) {
 Oop VM::newStr(const char* s, size_t len) {
   size_t total = offsetof(ObjStr, chars) + len + 1u;
   auto* o = reinterpret_cast<ObjStr*>(allocObj(CLS_STR, OBJ_STR, static_cast<uint32_t>(len), total));
+  if (!o) return kOopNil;
   if (len > 0 && s) {
     memcpy(o->chars, s, len);
   }
@@ -572,46 +599,25 @@ Oop VM::newStr(const char* s) {
   return newStr(s ? s : "", s ? strlen(s) : 0u);
 }
 
-Oop VM::newBytes(const uint8_t* b, size_t len) {
-  size_t total = offsetof(ObjBytes, bytes) + (len > 0 ? len : 1u);
-  auto* o = reinterpret_cast<ObjBytes*>(allocObj(CLS_BYTES, OBJ_BYTES, static_cast<uint32_t>(len), total));
-  if (len > 0 && b) {
-    memcpy(o->bytes, b, len);
-  }
-  return oopFromObj(&o->hdr);
-}
-
-Oop VM::newBuf(const char* initStr, size_t len) {
-  auto* o = reinterpret_cast<ObjBuf*>(allocObj(CLS_BUF, OBJ_BUF, 0, sizeof(ObjBuf)));
-  TempRootGuard rg(*this, oopFromObj(&o->hdr));
-  uint32_t cap = (len + 16u < 32u) ? 32u : static_cast<uint32_t>(len + 16u);
-  o->data = static_cast<char*>(allocExternal(cap));
-  if (len > 0 && initStr) {
-    memcpy(o->data, initStr, len);
-  }
-  o->data[len] = '\0';
-  o->len = static_cast<uint32_t>(len);
-  o->cap = cap;
-  return oopFromObj(&o->hdr);
-}
-
 Oop VM::newList(uint32_t initialCap) {
   auto* o = reinterpret_cast<ObjList*>(allocObj(CLS_LIST, OBJ_LIST, 0, sizeof(ObjList)));
+  if (!o) return kOopNil;
   TempRootGuard rg(*this, oopFromObj(&o->hdr));
   if (initialCap > 0) {
     o->items = static_cast<Oop*>(allocExternal(initialCap * sizeof(Oop)));
-    o->cap   = initialCap;
+    if (o->items) o->cap = initialCap;
   }
   o->len = 0;
   return oopFromObj(&o->hdr);
 }
 
 Oop VM::newListFrom(const Oop* elems, uint32_t count) {
-  // Root input elements temporarily in case allocObj triggers GC
   TempRootGuard rg(*this);
   for (uint32_t i = 0; i < count; i++) rg.push(elems[i]);
   Oop listOop = newList(count > 0 ? count : 2u);
+  if (!isObj(listOop)) return kOopNil;
   auto* l = reinterpret_cast<ObjList*>(objFromOop(listOop));
+  if (!l->items && count > 0) return kOopNil;
   for (uint32_t i = 0; i < count; i++) {
     l->items[i] = elems[i];
   }
@@ -620,12 +626,15 @@ Oop VM::newListFrom(const Oop* elems, uint32_t count) {
 }
 
 void VM::listAppend(Oop listOop, Oop val) {
+  if (!isObj(listOop)) return;
   TempRootGuard rg(*this, listOop);
   rg.push(val);
   auto* l = reinterpret_cast<ObjList*>(objFromOop(listOop));
   if (l->len >= l->cap) {
     uint32_t newCap = (l->cap == 0) ? 4u : (l->cap * 2u);
-    l->items = static_cast<Oop*>(reallocExternal(l->items, l->cap * sizeof(Oop), newCap * sizeof(Oop)));
+    Oop* fresh = static_cast<Oop*>(reallocExternal(l->items, l->cap * sizeof(Oop), newCap * sizeof(Oop)));
+    if (!fresh) return;
+    l->items = fresh;
     l->cap   = newCap;
   }
   l->items[l->len++] = val;
@@ -635,8 +644,10 @@ Oop VM::newDict(uint32_t initialCap) {
   uint32_t cap = 4u;
   while (cap < initialCap) cap <<= 1u;
   auto* o = reinterpret_cast<ObjDict*>(allocObj(CLS_DICT, OBJ_DICT, 0, sizeof(ObjDict)));
+  if (!o) return kOopNil;
   TempRootGuard rg(*this, oopFromObj(&o->hdr));
   o->entries = static_cast<DictEntry*>(allocExternal(cap * sizeof(DictEntry)));
+  if (!o->entries) return kOopNil;
   memset(o->entries, 0, cap * sizeof(DictEntry));
   o->len  = 0;
   o->used = 0;
@@ -649,6 +660,7 @@ Oop VM::newUsr(uint16_t clsId) {
   uint16_t nVars = c ? c->allVarCount : 0;
   size_t total = offsetof(ObjSlots, slots) + (nVars > 0 ? nVars : 1u) * sizeof(Oop);
   auto* o = reinterpret_cast<ObjSlots*>(allocObj(clsId, OBJ_SLOTS, nVars, total));
+  if (!o) return kOopNil;
   o->oid      = 0;
   o->onameSym = 0;
   for (uint16_t i = 0; i < nVars; i++) {
@@ -703,11 +715,10 @@ bool VM::truth(Oop v) const {
   if (isObj(v)) {
     ObjHeader* h = objFromOop(v);
     switch (static_cast<ObjFormat>(h->format)) {
-      case OBJ_STR:
-      case OBJ_BYTES: return h->size > 0;
-      case OBJ_LIST:  return reinterpret_cast<ObjList*>(h)->len > 0;
-      case OBJ_DICT:  return reinterpret_cast<ObjDict*>(h)->len > 0;
-      default:        return true;
+      case OBJ_STR:  return h->size > 0;
+      case OBJ_LIST: return reinterpret_cast<ObjList*>(h)->len > 0;
+      case OBJ_DICT: return reinterpret_cast<ObjDict*>(h)->len > 0;
+      default:       return true;
     }
   }
   return true;
@@ -732,8 +743,7 @@ uint32_t VM::oopHash(Oop v) const {
   if (isObj(v)) {
     ObjHeader* h = objFromOop(v);
     switch (static_cast<ObjFormat>(h->format)) {
-      case OBJ_STR:   return reinterpret_cast<ObjStr*>(h)->hash;
-      case OBJ_BYTES: return fnv1aBytes(reinterpret_cast<ObjBytes*>(h)->bytes, h->size);
+      case OBJ_STR: return reinterpret_cast<ObjStr*>(h)->hash;
       case OBJ_LIST: {
         auto* l = reinterpret_cast<ObjList*>(h);
         uint32_t acc = 17u;
@@ -766,11 +776,6 @@ bool VM::oopEquals(Oop a, Oop b) const {
       if (sa->hash != sb->hash) return false;
       return memcmp(sa->chars, sb->chars, ha->size) == 0;
     }
-    case OBJ_BYTES: {
-      if (ha->size != hb->size) return false;
-      return memcmp(reinterpret_cast<ObjBytes*>(ha)->bytes,
-                         reinterpret_cast<ObjBytes*>(hb)->bytes, ha->size) == 0;
-    }
     case OBJ_LIST: {
       auto* la = reinterpret_cast<ObjList*>(ha);
       auto* lb = reinterpret_cast<ObjList*>(hb);
@@ -783,13 +788,10 @@ bool VM::oopEquals(Oop a, Oop b) const {
     case OBJ_DICT: {
       auto* da = reinterpret_cast<ObjDict*>(ha);
       auto* db = reinterpret_cast<ObjDict*>(hb);
-      if (da->len != db->len) return false;
+      if (da->len != db->len || !da->entries || !db->entries) return false;
       for (uint32_t i = 0; i < da->cap; i++) {
         Oop k = da->entries[i].key;
         if (k != kOopNull && k != kOopSuper) {
-          Oop vb = dictGet(b, k);
-          if (vb == kOopNull) return false;
-          // Note: dictGet returns kOopNil if missing, so check existence explicitly:
           bool found = false;
           uint32_t mask = db->cap - 1u;
           uint32_t idx  = da->entries[i].hash & mask;
@@ -869,17 +871,19 @@ static void dictRehash(VM& vm, ObjDict* d, uint32_t newCap) {
   memset(fresh, 0, newCap * sizeof(DictEntry));
 
   uint32_t mask = newCap - 1u;
-  for (uint32_t i = 0; i < oldCap; i++) {
-    Oop k = oldEntries[i].key;
-    if (k != kOopNull && k != kOopSuper) {
-      uint32_t idx = oldEntries[i].hash & mask;
-      while (fresh[idx].key != kOopNull) {
-        idx = (idx + 1u) & mask;
+  if (oldEntries) {
+    for (uint32_t i = 0; i < oldCap; i++) {
+      Oop k = oldEntries[i].key;
+      if (k != kOopNull && k != kOopSuper) {
+        uint32_t idx = oldEntries[i].hash & mask;
+        while (fresh[idx].key != kOopNull) {
+          idx = (idx + 1u) & mask;
+        }
+        fresh[idx] = oldEntries[i];
       }
-      fresh[idx] = oldEntries[i];
     }
+    vm.freeExternal(oldEntries, oldCap * sizeof(DictEntry));
   }
-  vm.freeExternal(oldEntries, oldCap * sizeof(DictEntry));
   d->entries = fresh;
   d->cap     = newCap;
   d->used    = d->len;
@@ -888,7 +892,7 @@ static void dictRehash(VM& vm, ObjDict* d, uint32_t newCap) {
 Oop VM::dictGet(Oop dictOop, Oop key) const {
   if (!isObj(dictOop)) return kOopNil;
   auto* d = reinterpret_cast<ObjDict*>(objFromOop(dictOop));
-  if (d->len == 0 || d->cap == 0) return kOopNil;
+  if (d->len == 0 || d->cap == 0 || !d->entries) return kOopNil;
   uint32_t h    = oopHash(key);
   uint32_t mask = d->cap - 1u;
   uint32_t idx  = h & mask;
@@ -904,13 +908,15 @@ Oop VM::dictGet(Oop dictOop, Oop key) const {
 }
 
 void VM::dictPut(Oop dictOop, Oop key, Oop val) {
+  if (!isObj(dictOop)) return;
   TempRootGuard rg(*this, dictOop);
   rg.push(key);
   rg.push(val);
 
   auto* d = reinterpret_cast<ObjDict*>(objFromOop(dictOop));
-  if ((d->used + 1u) * 4u >= d->cap * 3u) {
-    dictRehash(*this, d, d->cap * 2u);
+  if (!d->entries || (d->used + 1u) * 4u >= d->cap * 3u) {
+    dictRehash(*this, d, d->cap ? (d->cap * 2u) : 4u);
+    if (!d->entries) return;
   }
   uint32_t h    = oopHash(key);
   uint32_t mask = d->cap - 1u;
@@ -939,8 +945,9 @@ void VM::dictPut(Oop dictOop, Oop key, Oop val) {
 }
 
 Oop VM::dictDel(Oop dictOop, Oop key) {
+  if (!isObj(dictOop)) return kOopNil;
   auto* d = reinterpret_cast<ObjDict*>(objFromOop(dictOop));
-  if (d->len == 0 || d->cap == 0) return kOopNil;
+  if (d->len == 0 || d->cap == 0 || !d->entries) return kOopNil;
   uint32_t h    = oopHash(key);
   uint32_t mask = d->cap - 1u;
   uint32_t idx  = h & mask;
@@ -963,6 +970,7 @@ void VM::dictSortedKeys(Oop dictOop, TtVec<Oop>& outKeys) const {
   outKeys.clear();
   if (!isObj(dictOop)) return;
   auto* d = reinterpret_cast<ObjDict*>(objFromOop(dictOop));
+  if (!d->entries) return;
   outKeys.reserve(d->len);
   for (uint32_t i = 0; i < d->cap; i++) {
     Oop k = d->entries[i].key;
@@ -995,7 +1003,7 @@ TtStr VM::toStdString(Oop v) {
   if (isFloat(v)) {
     float f = asFloat(v);
     int32_t tr = static_cast<int32_t>(f);
-    if (static_cast<float>(tr) == f && fabs(f) < 1e8f) {
+    if (static_cast<float>(tr) == f && fabsf(f) < 1e8f) {
       snprintf(buf, sizeof(buf), "%d", static_cast<int>(tr));
     } else {
       snprintf(buf, sizeof(buf), "%.6g", static_cast<double>(f));
@@ -1021,14 +1029,6 @@ TtStr VM::toStdString(Oop v) {
         auto* s = reinterpret_cast<ObjStr*>(h);
         return TtStr(s->chars, h->size);
       }
-      case OBJ_BYTES: {
-        auto* b = reinterpret_cast<ObjBytes*>(h);
-        return TtStr(reinterpret_cast<const char*>(b->bytes), h->size);
-      }
-      case OBJ_BUF: {
-        auto* b = reinterpret_cast<ObjBuf*>(h);
-        return b->data ? TtStr(b->data, b->len) : TtStr();
-      }
       case OBJ_CLS: {
         auto* c = reinterpret_cast<ObjCls*>(h);
         if (isObj(c->nameStr)) {
@@ -1039,16 +1039,10 @@ TtStr VM::toStdString(Oop v) {
       }
       case OBJ_METH: {
         auto* m = reinterpret_cast<ObjMeth*>(h);
-        if (!m->isPrim && m->source) {
+        if (m->source) {
           return TtStr(m->source, m->sourceLen);
         }
-        ObjCls* oc = clsById(m->onClsId);
-        TtStr out("\"<");
-        out += oc ? toStdString(oopFromObj(&oc->hdr)) : TtStr("?");
-        out += " ";
-        out += symCStr(m->nameSym);
-        out += "> Built-In\"";
-        return out;
+        return "\"<Method>\"";
       }
       case OBJ_LIST: {
         auto* l = reinterpret_cast<ObjList*>(h);
@@ -1114,17 +1108,6 @@ TtStr VM::toReprString(Oop v) {
         else out += c;
       }
       out += "'";
-      return out;
-    }
-    if (h->format == OBJ_BYTES) {
-      auto* b = reinterpret_cast<ObjBytes*>(h);
-      static const char kHex[] = "0123456789abcdef";
-      TtStr out = "(Hex de: '";
-      for (uint32_t i = 0; i < h->size; i++) {
-        out += kHex[(b->bytes[i] >> 4) & 0xF];
-        out += kHex[b->bytes[i] & 0xF];
-      }
-      out += "')";
       return out;
     }
   }

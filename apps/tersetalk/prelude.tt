@@ -2,13 +2,13 @@
 # Directive lines start at column 0; body lines are indented by 1 space.
 
 # --- Pen & Win convenience methods (moved from C++ to save Flash) ---
-meth NumCls pi
+clsmeth Num pi
  3.14159265
 
-meth NumCls tau
+clsmeth Num tau
  6.2831853
 
-meth NumCls e
+clsmeth Num e
  2.7182818
 
 meth Num sq
@@ -116,19 +116,34 @@ meth List cat:
  z = me copy.
  z ext: a
 
-meth List join:
- b = Buf new.
- n = me len.
- FOR(i: n range) DO(
-  IF(i > 0) THEN(b ap: a).
-  b ap: ((me at: i) str)).
- b str
-
 meth List join
  me join: ''
 
 meth List jam
  me join: ' '
+
+meth List +
+ IF(a isa: Num) THEN(FOR(x: me) MAP(x + a)) ELSE(
+  n = (me len) min: (a len).
+  FOR(i: n range) MAP((me at: i) + (a at: i)))
+
+meth List -
+ IF(a isa: Num) THEN(FOR(x: me) MAP(x - a)) ELSE(
+  n = (me len) min: (a len).
+  FOR(i: n range) MAP((me at: i) - (a at: i)))
+
+meth List *
+ IF(a isa: Num) THEN(FOR(x: me) MAP(x * a)) ELSE(
+  n = (me len) min: (a len).
+  FOR(i: n range) MAP((me at: i) * (a at: i)))
+
+meth List scale:
+ me * a
+
+meth List /
+ IF(a isa: Num) THEN(FOR(x: me) MAP(x / a)) ELSE(
+  n = (me len) min: (a len).
+  FOR(i: n range) MAP((me at: i) / (a at: i)))
 
 meth List dot:
  s = 0.
@@ -219,10 +234,10 @@ meth Dict copy
 meth Dict clone
  me copy
 
-meth WinCls open:title:
+clsmeth Win open:title:
  me open: a title: b size: 260 @ 180
 
-meth WinCls prompt:init:then:
+clsmeth Win prompt:init:then:
  r = me prompt: a init: b.
  IF(r) THEN(c value: r)
 
@@ -322,19 +337,52 @@ meth Obj flattenTo:
 meth Obj toJson
  Json en: me
 
-meth Str deHex
- Hex de: me
-
 meth Str fromJson
  Json de: me
 
-meth Bytes hex
- Hex en: me
+# --- Lightweight String Buffer (`Buf`) in pure TerseTalk ---
+cls Buf Usr
 
-meth ListCls range:
+vars Buf
+ parts
+
+clsmeth Buf new
+ up new init
+
+clsmeth Buf ap:
+ up new init ap: a
+
+clsmeth Buf append:
+ me ap: a
+
+meth Buf init
+ parts = List new.
+ me
+
+meth Buf ap:
+ IF(parts is: nil) THEN(parts = List new).
+ parts ap: (a str).
+ me
+
+meth Buf append:
+ me ap: a
+
+meth Buf clear
+ IF(parts) THEN(parts clear).
+ me
+
+meth Buf len
+ n = 0.
+ IF(parts) THEN(FOR(s: parts) DO(n = n + (s len))).
+ n
+
+meth Buf str
+ IF(parts) THEN(parts join: '') ELSE('')
+
+clsmeth List range:
  a range
 
-meth ListCls pairs:
+clsmeth List pairs:
  z = List new.
  FOR(k, v: a) DO(z at: k put: v).
  z
@@ -392,13 +440,13 @@ cls App Usr
 vars App
  myWin docName
 
-meth AppCls open
+clsmeth App open
  app = me new init.
  w = Win open: app title: (app docTitle).
  app myWin: w $ onStart.
  w
 
-meth AppCls fileIn:
+clsmeth App fileIn:
  p = a trim.
  IF((p starts: '/') not) THEN(p = '/sd/docs/' + p).
  IF((p ends: '.doc') not) THEN(p = p + '.doc').
@@ -413,7 +461,7 @@ meth AppCls fileIn:
  app loadDocState: (env at: 'state').
  w
 
-meth AppCls openDoc:
+clsmeth App openDoc:
  me fileIn: a
 
 meth App init

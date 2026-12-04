@@ -19,6 +19,255 @@ static HTTPClient gShHttp;
 static bool       gShStreamBusy = false;
 static const char* gLastVfsErr = "EIO";
 
+// ---------------------------------------------------------------------------
+// USB PC Tether /net Bridge (@@PCNET -> PC, @PCNET <- PC)
+// Used when Config "/net to PC" is enabled (`lakat tether -pc=dirname`).
+// ---------------------------------------------------------------------------
+static SemaphoreHandle_t gPcNetMutex = nullptr;
+static uint32_t          gPcNetSeq   = 0;
+
+static void ensurePcNetMutex() {
+  if (!gPcNetMutex) {
+    gPcNetMutex = xSemaphoreCreateMutex();
+  }
+}
+
+static const char kPcNetB64[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static String pcNetB64Encode(const uint8_t* data, size_t len) {
+  if (!data || len == 0) return "-";
+  String out;
+  out.reserve(((len + 2) / 3) * 4 + 1);
+  for (size_t i = 0; i < len; i += 3) {
+    uint32_t v = ((uint32_t)data[i]) << 16;
+    if (i + 1 < len) v |= ((uint32_t)data[i + 1]) << 8;
+    if (i + 2 < len) v |= (uint32_t)data[i + 2];
+    out += kPcNetB64[(v >> 18) & 0x3F];
+    out += kPcNetB64[(v >> 12) & 0x3F];
+    out += (i + 1 < len) ? kPcNetB64[(v >> 6) & 0x3F] : '=';
+    out += (i + 2 < len) ? kPcNetB64[v & 0x3F] : '=';
+  }
+  return out;
+}
+
+static inline int pcNetB64Val(char c) {
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+  if (c >= '0' && c <= '9') return c - '0' + 52;
+  if (c == '+') return 62;
+  if (c == '/') return 63;
+  return -1;
+}
+
+static size_t pcNetB64Decode(const char* in, size_t inLen, uint8_t* out, size_t maxOut) {
+  if (!in || inLen == 0 || (inLen == 1 && in[0] == '-')) return 0;
+  size_t outLen = 0;
+  uint32_t val = 0;
+  int valb = -8;
+  for (size_t i = 0; i < inLen; i++) {
+    char c = in[i];
+    if (c == '=' || c == '\r' || c == '\n' || c == ' ') continue;
+    int d = pcNetB64Val(c);
+    if (d < 0) continue;
+    val = (val << 6) | (uint32_t)d;
+    valb += 6;
+    if (valb >= 0) {
+      if (outLen < maxOut) out[outLen++] = (uint8_t)((val >> valb) & 0xFF);
+      valb -= 8;
+    }
+  }
+  return outLen;
+}
+
+static void setPcNetErrCode(const String& code) {
+  if (code == "ENOENT") gLastVfsErr = "ENOENT";
+  else if (code == "EACCES") gLastVfsErr = "EACCES";
+  else if (code == "EEXIST") gLastVfsErr = "EEXIST";
+  else if (code == "EINVAL") gLastVfsErr = "EINVAL";
+  else if (code == "ENODEV") gLastVfsErr = "ENODEV";
+  else if (code == "ENOTDIR") gLastVfsErr = "ENOTDIR";
+  else if (code == "EISDIR") gLastVfsErr = "EISDIR";
+  else gLastVfsErr = "EIO";
+}
+
+struct PcNetLsCtx {
+  LakatosFsEntry*        outEntries;
+  int                    maxEntries;
+  LakatosFsEntryCallback cb;
+  void*                  cbUser;
+  int                    storedCount;
+};
+
+static bool pcNetCall(const String& cmd, String& outRest,
+                      PcNetLsCtx* lsCtx = nullptr, uint32_t timeoutMs = 3500) {
+  gLastVfsErr = "EIO";
+  ensurePcNetMutex();
+  if (!gPcNetMutex || xSemaphoreTake(gPcNetMutex, pdMS_TO_TICKS(5000)) != pdTRUE) {
+    return false;
+  }
+
+  uint32_t seq = ++gPcNetSeq;
+  char seqStr[16];
+  snprintf(seqStr, sizeof(seqStr), "%lu", (unsigned long)seq);
+
+  Serial.printf("\r\n@@PCNET %s %s\r\n", seqStr, cmd.c_str());
+  Serial.flush();
+
+  String line;
+  line.reserve(256);
+  uint32_t startMs = millis();
+  bool ok = false;
+  bool done = false;
+
+  while (!done && (uint32_t)(millis() - startMs) < timeoutMs) {
+    if (Serial.available() > 0) {
+      int ch = Serial.read();
+      if (ch < 0) continue;
+      if (ch == '\r') continue;
+      if (ch != '\n') {
+        if (line.length() < 2048) line += (char)ch;
+        continue;
+      }
+      if (line.length() == 0) continue;
+
+      if (line.startsWith("@FUSE ")) {
+        String fRest = line.substring(6);
+        fRest.trim();
+        int sp = fRest.indexOf(' ');
+        if (sp > 0) {
+          String fSeq = fRest.substring(0, sp);
+          Serial.printf("@@FUSE %s ERR EBUSY\r\n", fSeq.c_str());
+        }
+      } else if (line.startsWith("@PCNET_ENT ")) {
+        String rest = line.substring(11);
+        int sp1 = rest.indexOf(' ');
+        if (sp1 > 0 && rest.substring(0, sp1) == seqStr) {
+          startMs = millis();
+          if (lsCtx) {
+            int sp2 = rest.indexOf(' ', sp1 + 1);
+            int sp3 = (sp2 > 0) ? rest.indexOf(' ', sp2 + 1) : -1;
+            int sp4 = (sp3 > 0) ? rest.indexOf(' ', sp3 + 1) : -1;
+            if (sp4 > 0) {
+              LakatosFsEntry e;
+              memset(&e, 0, sizeof(e));
+              e.isDir = (rest.substring(sp1 + 1, sp2) == "1");
+              e.size  = atoll(rest.substring(sp2 + 1, sp3).c_str());
+              e.mtime = atoll(rest.substring(sp3 + 1, sp4).c_str());
+              String nm = rest.substring(sp4 + 1);
+              strncpy(e.name, nm.c_str(), sizeof(e.name) - 1);
+              e.name[sizeof(e.name) - 1] = '\0';
+              if (e.name[0] != '\0') {
+                if (lsCtx->outEntries && lsCtx->storedCount < lsCtx->maxEntries) {
+                  lsCtx->outEntries[lsCtx->storedCount++] = e;
+                } else if (!lsCtx->outEntries && lsCtx->cb) {
+                  lsCtx->cb(e, lsCtx->cbUser);
+                  lsCtx->storedCount++;
+                }
+              }
+            }
+          }
+        }
+      } else if (line.startsWith("@PCNET ")) {
+        String rest = line.substring(7);
+        int sp1 = rest.indexOf(' ');
+        if (sp1 > 0 && rest.substring(0, sp1) == seqStr) {
+          String rem = rest.substring(sp1 + 1);
+          int sp2 = rem.indexOf(' ');
+          String status = (sp2 > 0) ? rem.substring(0, sp2) : rem;
+          String tail   = (sp2 > 0) ? rem.substring(sp2 + 1) : "";
+          tail.trim();
+          if (status == "OK") {
+            outRest = tail;
+            ok = true;
+          } else {
+            setPcNetErrCode(tail);
+            ok = false;
+          }
+          done = true;
+        }
+      }
+      line = "";
+    } else {
+      vTaskDelay(1);
+    }
+  }
+
+  xSemaphoreGive(gPcNetMutex);
+  return ok;
+}
+
+static bool pcNetStat(const String& subPath, LakatosFsEntry* outEntry) {
+  String rest;
+  if (!pcNetCall("STAT " + subPath, rest)) return false;
+  int sp1 = rest.indexOf(' ');
+  int sp2 = (sp1 > 0) ? rest.indexOf(' ', sp1 + 1) : -1;
+  if (sp1 <= 0 || sp2 <= 0) return false;
+  memset(outEntry, 0, sizeof(*outEntry));
+  const char* slash = strrchr(subPath.c_str(), '/');
+  const char* baseName = slash ? (slash + 1) : subPath.c_str();
+  strncpy(outEntry->name, baseName[0] ? baseName : "/", sizeof(outEntry->name) - 1);
+  outEntry->isDir = (rest.substring(0, sp1) == "1");
+  outEntry->size  = atoll(rest.substring(sp1 + 1, sp2).c_str());
+  outEntry->mtime = atoll(rest.substring(sp2 + 1).c_str());
+  return true;
+}
+
+static int pcNetLs(const String& subPath, LakatosFsEntry* outEntries, int maxEntries,
+                   LakatosFsEntryCallback cb, void* cbUser) {
+  PcNetLsCtx ctx{outEntries, maxEntries, cb, cbUser, 0};
+  String rest;
+  if (!pcNetCall("LS " + subPath, rest, &ctx, 6000)) return -1;
+  return ctx.storedCount;
+}
+
+static int32_t pcNetRead(const String& subPath, uint32_t offset, void* buf, size_t len) {
+  uint8_t* dst = (uint8_t*)buf;
+  size_t total = 0;
+  while (total < len) {
+    size_t want = len - total;
+    if (want > 1024) want = 1024;
+    String cmd = "READ " + subPath + " " + String((unsigned long)(offset + total)) + " " + String((unsigned)want);
+    String rest;
+    if (!pcNetCall(cmd, rest, nullptr, 4000)) {
+      return (total > 0) ? (int32_t)total : -1;
+    }
+    int sp = rest.indexOf(' ');
+    if (sp <= 0) return (total > 0) ? (int32_t)total : -1;
+    int got = rest.substring(0, sp).toInt();
+    if (got <= 0) break;
+    String b64 = rest.substring(sp + 1);
+    b64.trim();
+    size_t dec = pcNetB64Decode(b64.c_str(), b64.length(), dst + total, want);
+    if ((int)dec > got) dec = (size_t)got;
+    total += dec;
+    if (dec < want) break;
+  }
+  return (int32_t)total;
+}
+
+static bool pcNetWrite(const String& subPath, const char* mode, uint32_t offset,
+                       const void* buf, size_t len) {
+  const uint8_t* src = (const uint8_t*)buf;
+  if (len == 0 || !src) {
+    String rest;
+    String cmd = "WRITE " + subPath + " " + String(mode) + " " + String((unsigned long)offset) + " -";
+    return pcNetCall(cmd, rest, nullptr, 4000);
+  }
+  size_t sent = 0;
+  while (sent < len) {
+    size_t chunk = len - sent;
+    if (chunk > 768) chunk = 768;
+    const char* m = (sent == 0) ? mode : "A";
+    String b64 = pcNetB64Encode(src + sent, chunk);
+    String cmd = "WRITE " + subPath + " " + String(m) + " " + String((unsigned long)(offset + sent)) + " " + b64;
+    String rest;
+    if (!pcNetCall(cmd, rest, nullptr, 4000)) return false;
+    sent += chunk;
+  }
+  return true;
+}
+
 const char* lakatosFsLastError() {
   return gLastVfsErr ? gLastVfsErr : "EIO";
 }
@@ -459,6 +708,11 @@ static int lakatosFsLsCommon(const char* path, LakatosFsEntry* outEntries, int m
       }
     }
   } else if (b == VFS_SH) {
+    if (lakatosGetNetToPc()) {
+      count = pcNetLs(subPath, outEntries, maxEntries, cb, cbUser);
+      lakatosDevLogf("VFS ls %s (PC) -> %d entries", path ? path : "", count);
+      return count;
+    }
     if (WiFi.status() != WL_CONNECTED) return -1;
     WiFiClient cli;
     HTTPClient http;
@@ -521,6 +775,9 @@ bool lakatosFsStat(const char* path, LakatosFsEntry* outEntry) {
     f.close();
     return true;
   } else if (b == VFS_SH) {
+    if (lakatosGetNetToPc()) {
+      return pcNetStat(subPath, outEntry);
+    }
     if (WiFi.status() != WL_CONNECTED) return false;
     WiFiClient client;
     HTTPClient http;
@@ -579,6 +836,13 @@ int32_t lakatosFsRead(const char* path, uint32_t offset, void* buf, size_t len) 
     }
     return n;
   } else if (b == VFS_SH) {
+    if (lakatosGetNetToPc()) {
+      int32_t got = pcNetRead(subPath, offset, buf, len);
+      if (offset == 0) {
+        lakatosDevLogf("VFS read %s (PC, len=%u) -> %ld B", path, (unsigned)len, (long)got);
+      }
+      return got;
+    }
     if (WiFi.status() != WL_CONNECTED) return -1;
     WiFiClient client;
     client.setNoDelay(true);
@@ -629,6 +893,7 @@ int32_t lakatosFsRead(const char* path, uint32_t offset, void* buf, size_t len) 
 
 static WiFiClient gNetPutClient;
 static bool       gNetPutOpen    = false;
+static bool       gNetPutIsPc    = false;
 static String     gNetPutPath    = "";
 static String     gNetPutSubPath = "";
 static size_t     gNetPutBytes   = 0;
@@ -708,10 +973,11 @@ static int readNetPutResponseCode(WiFiClient& c, uint32_t timeoutMs) {
 }
 
 void lakatosNetPutAbort() {
-  if (gNetPutOpen || gNetPutClient.connected()) {
+  if (!gNetPutIsPc && (gNetPutOpen || gNetPutClient.connected())) {
     gNetPutClient.stop();
   }
   gNetPutOpen    = false;
+  gNetPutIsPc    = false;
   gNetPutPath    = "";
   gNetPutSubPath = "";
   gNetPutBytes   = 0;
@@ -723,6 +989,15 @@ bool lakatosNetPutBegin(const char* path) {
 
   String subPath;
   if (parseVfsPath(path, subPath) != VFS_SH) return false;
+  if (lakatosGetNetToPc()) {
+    if (!pcNetWrite(subPath, "W", 0, nullptr, 0)) return false;
+    gNetPutOpen    = true;
+    gNetPutIsPc    = true;
+    gNetPutPath    = String(path);
+    gNetPutSubPath = subPath;
+    gNetPutBytes   = 0;
+    return true;
+  }
   if (WiFi.status() != WL_CONNECTED) return false;
 
   String host, prefix;
@@ -775,6 +1050,12 @@ bool lakatosNetPutWrite(const char* path, const char* mode, uint32_t offset, con
     }
   }
 
+  if (gNetPutIsPc) {
+    bool ok = pcNetWrite(gNetPutSubPath, isTrunc ? "W" : "A", offset, buf, len);
+    if (ok) gNetPutBytes += len;
+    return ok;
+  }
+
   if (gNetPutClient.available() > 0) {
     int earlyCode = readNetPutResponseCode(gNetPutClient, 200);
     if (earlyCode > 0 && (earlyCode < 200 || earlyCode >= 300)) {
@@ -811,6 +1092,12 @@ bool lakatosNetPutCommit(const char* path) {
   gLastVfsErr = "EIO";
   if (!gNetPutOpen || (path && path[0] && gNetPutPath != path)) {
     return false;
+  }
+  if (gNetPutIsPc) {
+    size_t totalBytes = gNetPutBytes;
+    lakatosNetPutAbort();
+    lakatosDevLogf("VFS write %s (%u B, PC) -> OK", path ? path : "", (unsigned)totalBytes);
+    return true;
   }
 
   bool wroteEnd = writeAllToClient(gNetPutClient, (const uint8_t*)"0\r\n\r\n", 5);
@@ -878,6 +1165,8 @@ bool lakatosFsWriteAt(const char* path, uint32_t offset, const void* buf, size_t
     size_t w = f.write((const uint8_t*)buf, len);
     f.close();
     return w == len;
+  } else if (b == VFS_SH && lakatosGetNetToPc()) {
+    return pcNetWrite(subPath, "A", offset, buf, len);
   }
   return false;
 }
@@ -891,6 +1180,10 @@ bool lakatosFsMkdir(const char* path, bool parents) {
   } else if (b == VFS_SD) {
     return ensureSdMounted() && SD.mkdir(subPath.c_str());
   } else if (b == VFS_SH) {
+    if (lakatosGetNetToPc()) {
+      String rest;
+      return pcNetCall("MKDIR " + subPath + (parents ? " 1" : " 0"), rest);
+    }
     if (WiFi.status() != WL_CONNECTED) return false;
     WiFiClient client;
     HTTPClient http;
@@ -916,6 +1209,10 @@ bool lakatosFsRmdir(const char* path) {
   } else if (b == VFS_SD) {
     return ensureSdMounted() && SD.rmdir(subPath.c_str());
   } else if (b == VFS_SH) {
+    if (lakatosGetNetToPc()) {
+      String rest;
+      return pcNetCall("RMDIR " + subPath, rest);
+    }
     if (WiFi.status() != WL_CONNECTED) return false;
     WiFiClient client;
     HTTPClient http;
@@ -941,6 +1238,10 @@ bool lakatosFsRm(const char* path) {
   } else if (b == VFS_SD) {
     return ensureSdMounted() && SD.remove(subPath.c_str());
   } else if (b == VFS_SH) {
+    if (lakatosGetNetToPc()) {
+      String rest;
+      return pcNetCall("RM " + subPath, rest);
+    }
     if (WiFi.status() != WL_CONNECTED) return false;
     WiFiClient client;
     HTTPClient http;
@@ -986,6 +1287,11 @@ int64_t lakatosFsDu(const char* path) {
   } else if (b == VFS_SD) {
     return ensureSdMounted() ? duFsRecursive(SD, subPath) : -1;
   } else if (b == VFS_SH) {
+    if (lakatosGetNetToPc()) {
+      String rest;
+      if (!pcNetCall("DU " + subPath, rest)) return -1;
+      return atoll(rest.c_str());
+    }
     if (WiFi.status() != WL_CONNECTED) return -1;
     WiFiClient client;
     client.setNoDelay(true);
@@ -1167,6 +1473,8 @@ struct LakatosVfsStream {
   HTTPClient* httpPtr    = nullptr;
   WiFiClient* stream     = nullptr;
   bool        usesShared = false;
+  bool        isPcNet    = false;
+  String      pcPath;
   int64_t     contentLen = -1;
   uint32_t    bytesRead  = 0;
   uint32_t    openMs     = 0;
@@ -1197,6 +1505,19 @@ LakatosVfsStream* lakatosFsOpenRead(const char* path) {
     lakatosDevLogf("VFS open %s (%lld B)", path, (long long)s->contentLen);
     return s;
   } else if (b == VFS_SH) {
+    if (lakatosGetNetToPc()) {
+      LakatosFsEntry st;
+      if (!pcNetStat(subPath, &st) || st.isDir) {
+        delete s;
+        return nullptr;
+      }
+      s->isPcNet    = true;
+      s->pcPath     = subPath;
+      s->contentLen = st.size;
+      s->bytesRead  = 0;
+      lakatosDevLogf("VFS open %s (PC, %lld B)", path, (long long)s->contentLen);
+      return s;
+    }
     if (WiFi.status() != WL_CONNECTED) { delete s; return nullptr; }
     String url = buildShTargetUrl(subPath);
     WiFiClient* cli = nullptr;
@@ -1261,6 +1582,16 @@ int32_t lakatosFsStreamRead(LakatosVfsStream* s, void* buf, size_t len) {
     if (got > 0) s->bytesRead += (uint32_t)got;
     return got;
   } else if (s->backend == VFS_SH) {
+    if (s->isPcNet) {
+      if (s->contentLen >= 0) {
+        int64_t rem = s->contentLen - (int64_t)s->bytesRead;
+        if (rem <= 0) return 0;
+        if ((int64_t)len > rem) len = (size_t)rem;
+      }
+      int32_t got = pcNetRead(s->pcPath, s->bytesRead, buf, len);
+      if (got > 0) s->bytesRead += (uint32_t)got;
+      return got;
+    }
     if (!s->stream || !s->httpPtr) return -1;
     if (s->contentLen >= 0) {
       int64_t rem = s->contentLen - (int64_t)s->bytesRead;
@@ -1308,6 +1639,10 @@ bool lakatosFsStreamSkip(LakatosVfsStream* s, size_t len) {
     if (ok) s->bytesRead += (uint32_t)len;
     return ok;
   } else if (s->backend == VFS_SH) {
+    if (s->isPcNet) {
+      s->bytesRead += (uint32_t)len;
+      return true;
+    }
     uint8_t discard[256];
     size_t rem = len;
     while (rem > 0) {

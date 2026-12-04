@@ -18,8 +18,6 @@ enum ObjFormat : uint8_t {
   OBJ_FREE  = 0,
   OBJ_SLOTS = 1,
   OBJ_STR   = 2,
-  OBJ_BYTES = 3,
-  OBJ_BUF   = 4,
   OBJ_LIST  = 5,
   OBJ_DICT  = 6,
   OBJ_CLS   = 7,
@@ -57,18 +55,6 @@ struct ObjStr {
   char      chars[4];
 };
 
-struct ObjBytes {
-  ObjHeader hdr;
-  uint8_t   bytes[8];
-};
-
-struct ObjBuf {
-  ObjHeader hdr;
-  char*     data;
-  uint32_t  len;
-  uint32_t  cap;
-};
-
 struct ObjList {
   ObjHeader hdr;
   Oop*      items;
@@ -90,11 +76,22 @@ struct ObjDict {
   uint32_t   cap;
 };
 
+using PrimFn = Oop (*)(VM& vm, Oop rcvr, const Oop* args, uint8_t numArgs);
+
+struct PrimEntry {
+  uint16_t    clsId;
+  uint8_t     isClassSide;
+  uint8_t     pad;
+  const char* name;
+  PrimFn      fn;
+};
+
 struct SendSite {
   uint32_t selectorSym;
-  uint16_t cachedClsId;
+  uint16_t cachedKey;   // clsId | (isClassSide ? 0x8000u : 0u)
   uint16_t cachedGen;
-  ObjMeth* cachedMeth;
+  ObjMeth* cachedMeth;  // non-null if user/prelude method
+  PrimFn   cachedPrim;  // non-null if C++ primitive
   uint16_t sourceLoc;
   uint16_t pad;
 };
@@ -111,6 +108,7 @@ struct BlkParam {
 };
 
 struct CompiledCode {
+  uint32_t      slabBytes;
   uint32_t*     code;
   uint32_t      codeLen;
   Oop*          consts;
@@ -121,24 +119,24 @@ struct CompiledCode {
   uint16_t      numLocals;
   uint16_t      onClsId;
   uint32_t      methNameSym;
+  bool          isClassSide;
   bool          capturesFrame;
   uint8_t       blkParamCount;
   BlkParam*     blkParams;
 };
 
-using PrimFn = Oop (*)(VM& vm, Oop rcvr, const Oop* args, uint8_t numArgs);
-
 struct ObjMeth {
   ObjHeader     hdr;
   uint16_t      onClsId;
-  bool          isPrim;
-  bool          ownsSource;
-  bool          trace;
-  bool          isPrimordial;
-  bool          isAutoAccessor;
+  uint8_t       isClassSide    : 1;
+  uint8_t       ownsSource     : 1;
+  uint8_t       trace          : 1;
+  uint8_t       isPrimordial   : 1;
+  uint8_t       isAutoAccessor : 1;
+  uint8_t       flagsPad       : 3;
+  uint8_t       padByte;
   uint32_t      nameSym;
   uint32_t      abbrevSym;
-  PrimFn        prim;
   CompiledCode* comp;
   const char*   source;
   uint32_t      sourceLen;
@@ -159,7 +157,8 @@ struct ObjCls {
   uint8_t   padByte;
   Oop       nameStr;
   uint32_t  nameSym;
-  Oop       methDict;
+  Oop       instMethDict;
+  Oop       clsMethDict;
   uint16_t  myVarCount;
   uint16_t  allVarCount;
   uint32_t* allVarSyms;
@@ -224,10 +223,12 @@ struct HeapArena {
   uint32_t gcCount       = 0;
   uint32_t searchCursor  = 4;
 
-  bool init(uint32_t arenaBytes);
-  void resetInPlace();
-  void destroy();
-  void* allocRaw(uint32_t payloadBytes, bool isGcObj);
+  bool     init(uint32_t arenaBytes);
+  void     resetInPlace();
+  void     destroy();
+  void*    allocRaw(uint32_t payloadBytes, bool isGcObj);
+  void     freeRaw(void* payloadPtr);
+  uint32_t rawPayloadCap(const void* payloadPtr) const;
 };
 
 void freeCompiledCode(CompiledCode* cc, HeapArena& arena);

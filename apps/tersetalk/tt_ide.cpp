@@ -109,15 +109,6 @@ static void drawBtn(const LakatosApi* os, int16_t x, int16_t y, int16_t w, int16
   os->tft_draw_string(lbl, x + w / 2, y + h / 2, 1);
 }
 
-static bool endsWithClsCI(const char* name) {
-  if (!name) return false;
-  size_t len = strlen(name);
-  if (len <= 3) return false;
-  return tt_tolower(name[len - 3]) == 'c' &&
-         tt_tolower(name[len - 2]) == 'l' &&
-         tt_tolower(name[len - 1]) == 's';
-}
-
 // ===========================================================================
 // 1. Workspace
 // ===========================================================================
@@ -254,29 +245,42 @@ struct BrowserState {
   int      methScroll;
   int      srcScroll;
   int8_t   activeSb;     // 0=none, 1=cls, 2=meth, 3=src
-  bool     hideCls;      // "No *Cls" toggle
+  bool     classSide;    // false = INST methods, true = CLASS methods
   uint16_t filterIds[32];
   int      filterCount;  // >0 when "Find Class" filter is active
 };
 
 static const char* brName(void*) { return "Browser"; }
 
+static void brCollectMethodKeys(ObjCls* cls, bool classSide, VM& vm, TtVec<Oop>& outKeys) {
+  outKeys.clear();
+  if (!cls) return;
+  Oop uDict = classSide ? cls->clsMethDict : cls->instMethDict;
+  if (isObj(uDict)) {
+    vm.dictSortedKeys(uDict, outKeys);
+  }
+  collectClassPrims(cls->clsId, classSide, vm, outKeys);
+  for (size_t i = 1; i < outKeys.size(); i++) {
+    Oop key = outKeys[i];
+    size_t j = i;
+    while (j > 0 && vm.oopCompare(key, outKeys[j - 1]) < 0) {
+      outKeys[j] = outKeys[j - 1];
+      j--;
+    }
+    outKeys[j] = key;
+  }
+}
+
 static int brBuildVisibleClasses(BrowserState* st, VM& vm, uint16_t* out, int maxOut) {
   int n = 0;
   if (st->filterCount > 0) {
     for (int i = 0; i < st->filterCount && n < maxOut; i++) {
-      ObjCls* c = vm.clsById(st->filterIds[i]);
-      if (!c) continue;
-      if (st->hideCls && endsWithClsCI(vm.symCStr(c->nameSym))) continue;
-      out[n++] = st->filterIds[i];
+      if (vm.clsById(st->filterIds[i])) out[n++] = st->filterIds[i];
     }
     return n;
   }
   for (uint16_t id = 1; id <= vm.classCount && n < maxOut; id++) {
-    ObjCls* c = vm.clsById(id);
-    if (!c) continue;
-    if (st->hideCls && endsWithClsCI(vm.symCStr(c->nameSym))) continue;
-    out[n++] = id;
+    if (vm.clsById(id)) out[n++] = id;
   }
   return n;
 }
@@ -294,22 +298,11 @@ static bool brApplyFindClass(BrowserState* st, VM& vm, const char* query) {
   if (foundId == 0) return false;
 
   st->filterCount = 0;
-  auto addUnique = [&](uint16_t cid) {
-    if (cid == 0 || st->filterCount >= 32) return;
-    for (int i = 0; i < st->filterCount; i++) {
-      if (st->filterIds[i] == cid) return;
-    }
-    st->filterIds[st->filterCount++] = cid;
-  };
-
   uint16_t cur = foundId;
-  for (int depth = 0; depth < 16 && cur != 0; depth++) {
+  for (int depth = 0; depth < 16 && cur != 0 && st->filterCount < 32; depth++) {
     ObjCls* c = vm.clsById(cur);
     if (!c) break;
-    addUnique(cur);
-    if (c->hdr.clsId != 0 && c->hdr.clsId != cur) {
-      addUnique(c->hdr.clsId);
-    }
+    st->filterIds[st->filterCount++] = cur;
     if (c->superClsId == cur) break;
     cur = c->superClsId;
   }
@@ -322,40 +315,48 @@ static bool brApplyFindClass(BrowserState* st, VM& vm, const char* query) {
 }
 
 static void brGetSrcBuf(BrowserState* st, VM& vm, char* out, size_t outSz) {
-  strncpy(out, "(primitive or no source)", outSz - 1);
-  out[outSz - 1] = '\0';
+  out[0] = '\0';
   ObjCls* cls = vm.clsById((uint16_t)st->selClsId);
-  if (!cls || !isObj(cls->methDict)) return;
+  if (!cls) return;
   TtVec<Oop> keys;
-  vm.dictSortedKeys(cls->methDict, keys);
+  brCollectMethodKeys(cls, st->classSide, vm, keys);
+  if (keys.empty()) {
+    strncpy(out, st->classSide ? "(no class methods)" : "(no instance methods)", outSz - 1);
+    out[outSz - 1] = '\0';
+    return;
+  }
   if (st->selMeth >= 0 && st->selMeth < (int)keys.size()) {
-    Oop mv = vm.dictGet(cls->methDict, keys[(size_t)st->selMeth]);
+    Oop uDict = st->classSide ? cls->clsMethDict : cls->instMethDict;
+    Oop mv = isObj(uDict) ? vm.dictGet(uDict, keys[(size_t)st->selMeth]) : kOopNil;
     if (isObj(mv) && objFromOop(mv)->format == OBJ_METH) {
       auto* m = reinterpret_cast<ObjMeth*>(objFromOop(mv));
       if (m->source && m->sourceLen > 0) {
         size_t n = (m->sourceLen < outSz - 1) ? m->sourceLen : (outSz - 1);
         memcpy(out, m->source, n);
         out[n] = '\0';
+        return;
       }
     }
+    strncpy(out, "(C++ primitive)", outSz - 1);
+    out[outSz - 1] = '\0';
   }
 }
 
 static void brEditSelected(BrowserState* st, VM& vm, WindowManager& wm, Window& win) {
   if (!wm.os || !wm.os->prompt_keyboard) return;
   ObjCls* cls = vm.clsById((uint16_t)st->selClsId);
-  if (!cls || !isObj(cls->methDict)) return;
+  if (!cls) return;
   TtVec<Oop> keys;
-  vm.dictSortedKeys(cls->methDict, keys);
+  brCollectMethodKeys(cls, st->classSide, vm, keys);
   if (st->selMeth < 0 || st->selMeth >= (int)keys.size()) return;
   TtStr selName = vm.toStdString(keys[(size_t)st->selMeth]);
-  Oop mv = vm.dictGet(cls->methDict, keys[(size_t)st->selMeth]);
-  if (!isObj(mv) || objFromOop(mv)->format != OBJ_METH) return;
-  auto* m = reinterpret_cast<ObjMeth*>(objFromOop(mv));
-  if (m->isPrim) {
+  Oop uDict = st->classSide ? cls->clsMethDict : cls->instMethDict;
+  Oop mv = isObj(uDict) ? vm.dictGet(uDict, keys[(size_t)st->selMeth]) : kOopNil;
+  if (!isObj(mv) || objFromOop(mv)->format != OBJ_METH) {
     wm.showBanner("Cannot edit C++ primitive", 2000);
     return;
   }
+  auto* m = reinterpret_cast<ObjMeth*>(objFromOop(mv));
 
   char buf[384];
   size_t len = 0;
@@ -369,13 +370,14 @@ static void brEditSelected(BrowserState* st, VM& vm, WindowManager& wm, Window& 
   buf[len] = '\0';
 
   char title[48];
-  snprintf(title, sizeof(title), "%s %s", vm.symCStr(cls->nameSym), selName.c_str());
+  snprintf(title, sizeof(title), "%s%s %s",
+           vm.symCStr(cls->nameSym), st->classSide ? " cls" : "", selName.c_str());
   int r = wm.os->prompt_keyboard(title, buf, sizeof(buf), false);
   wm.needsRedraw = true;
   if (r <= 0) return;
 
   vm.clearErr();
-  vm.addUsrMeth(cls, selName.c_str(), "", buf, strlen(buf), false, true);
+  vm.addUsrMeth(cls, st->classSide, selName.c_str(), "", buf, strlen(buf), false, true);
   if (vm.hasErr) {
     wm.showBanner(vm.errMsg, 4000);
     vm.clearErr();
@@ -394,7 +396,8 @@ static void brNewMethod(BrowserState* st, VM& vm, WindowManager& wm, Window& win
   char selBuf[48];
   selBuf[0] = '\0';
   char title[48];
-  snprintf(title, sizeof(title), "New selector on %s", vm.symCStr(cls->nameSym));
+  snprintf(title, sizeof(title), "New %sselector on %s",
+           st->classSide ? "cls " : "", vm.symCStr(cls->nameSym));
   if (wm.os->prompt_keyboard(title, selBuf, sizeof(selBuf), false) <= 0 || !selBuf[0]) {
     wm.needsRedraw = true;
     return;
@@ -403,13 +406,14 @@ static void brNewMethod(BrowserState* st, VM& vm, WindowManager& wm, Window& win
   char bodyBuf[384];
   strncpy(bodyBuf, "me", sizeof(bodyBuf) - 1);
   bodyBuf[sizeof(bodyBuf) - 1] = '\0';
-  snprintf(title, sizeof(title), "%s %s", vm.symCStr(cls->nameSym), selBuf);
+  snprintf(title, sizeof(title), "%s%s %s",
+           vm.symCStr(cls->nameSym), st->classSide ? " cls" : "", selBuf);
   int r = wm.os->prompt_keyboard(title, bodyBuf, sizeof(bodyBuf), false);
   wm.needsRedraw = true;
   if (r <= 0) return;
 
   vm.clearErr();
-  vm.addUsrMeth(cls, selBuf, "", bodyBuf, strlen(bodyBuf), false, true);
+  vm.addUsrMeth(cls, st->classSide, selBuf, "", bodyBuf, strlen(bodyBuf), false, true);
   if (vm.hasErr) {
     wm.showBanner(vm.errMsg, 4000);
     vm.clearErr();
@@ -418,13 +422,6 @@ static void brNewMethod(BrowserState* st, VM& vm, WindowManager& wm, Window& win
   }
   st->srcScroll = 0;
   win.dirty = true;
-}
-
-static void brMenuToggleNoCls(WindowManager& wm, void* ctx) {
-  auto* st = (BrowserState*)ctx;
-  st->hideCls = !st->hideCls;
-  st->clsScroll = 0;
-  wm.needsRedraw = true;
 }
 
 static void brMenuFindClass(WindowManager& wm, void* ctx) {
@@ -449,7 +446,6 @@ static void brMenuShowAll(WindowManager& wm, void* ctx) {
 
 static void brPopulateMenu(void* ctx, WindowManager& wm) {
   auto* st = (BrowserState*)ctx;
-  wm.addMenuItem(st->hideCls ? "Show *Cls" : "No *Cls", "", brMenuToggleNoCls, st);
   wm.addMenuItem("Find Class...", "", brMenuFindClass, st);
   if (st->filterCount > 0) {
     wm.addMenuItem("Show All Classes", "", brMenuShowAll, st);
@@ -460,11 +456,14 @@ static void brPaint(void* ctx, VM& vm, const LakatosApi* os, Window&,
                     int16_t cx, int16_t cy, int16_t cw, int16_t ch) {
   auto* st = (BrowserState*)ctx;
 
-  int16_t bh = 16;
-  int16_t halfW = (int16_t)(cw / 2);
-  drawBtn(os, cx,         cy, halfW - 1,  bh, "EDIT", 0x0339);
-  drawBtn(os, cx + halfW, cy, cw - halfW, bh, "NEW",  LAKATOS_DARKGREEN);
+  int16_t bh   = 16;
+  int16_t btnW = (int16_t)(cw / 3);
+  drawBtn(os, cx,            cy, btnW - 1,      bh, st->classSide ? "CLASS" : "INST",
+          st->classSide ? 0x5280 : 0x2945);
+  drawBtn(os, cx + btnW,     cy, btnW - 1,      bh, "EDIT", 0x0339);
+  drawBtn(os, cx + btnW * 2, cy, cw - btnW * 2, bh, "NEW",  LAKATOS_DARKGREEN);
 
+  int16_t halfW = (int16_t)(cw / 2);
   int16_t listY = (int16_t)(cy + bh + 1);
   int16_t listH = (int16_t)(((ch - bh - 3) * 3) / 4);
   int rows = listH / 12;
@@ -511,9 +510,9 @@ static void brPaint(void* ctx, VM& vm, const LakatosApi* os, Window&,
   os->tft_draw_rect(cx + halfW, listY, rightW, listH, LAKATOS_DARKGREY);
   int totalM = 0;
   ObjCls* cls = vm.clsById((uint16_t)st->selClsId);
-  if (cls && isObj(cls->methDict)) {
+  if (cls) {
     TtVec<Oop> keys;
-    vm.dictSortedKeys(cls->methDict, keys);
+    brCollectMethodKeys(cls, st->classSide, vm, keys);
     totalM = (int)keys.size();
     int maxMScroll = totalM - rows;
     if (maxMScroll < 0) maxMScroll = 0;
@@ -555,6 +554,7 @@ static void brTouch(void* ctx, VM& vm, WindowManager& wm, Window& win,
   int16_t cx, cy, cw, ch;
   wm.clientRect(win, cx, cy, cw, ch);
   int16_t bh = 16;
+  int16_t btnW = (int16_t)(cw / 3);
   int16_t halfW = (int16_t)(cw / 2);
   int16_t listY = (int16_t)(bh + 1);
   int16_t listH = (int16_t)(((ch - bh - 3) * 3) / 4);
@@ -587,12 +587,9 @@ static void brTouch(void* ctx, VM& vm, WindowManager& wm, Window& win,
   }
   if (st->activeSb == 2) {
     ObjCls* cls = vm.clsById((uint16_t)st->selClsId);
-    int totalM = 0;
-    if (cls && isObj(cls->methDict)) {
-      TtVec<Oop> keys;
-      vm.dictSortedKeys(cls->methDict, keys);
-      totalM = (int)keys.size();
-    }
+    TtVec<Oop> keys;
+    brCollectMethodKeys(cls, st->classSide, vm, keys);
+    int totalM = (int)keys.size();
     int ns = scrollPosFromTouch(ly, listY, listH, rows, totalM);
     if (ns != st->methScroll) { st->methScroll = ns; win.dirty = true; }
     return;
@@ -612,8 +609,17 @@ static void brTouch(void* ctx, VM& vm, WindowManager& wm, Window& win,
   if (!isDown) return;
 
   if (ly < listY) {
-    if (lx < halfW) brEditSelected(st, vm, wm, win);
-    else            brNewMethod(st, vm, wm, win);
+    if (lx < btnW) {
+      st->classSide  = !st->classSide;
+      st->selMeth    = 0;
+      st->methScroll = 0;
+      st->srcScroll  = 0;
+      win.dirty      = true;
+    } else if (lx < btnW * 2) {
+      brEditSelected(st, vm, wm, win);
+    } else {
+      brNewMethod(st, vm, wm, win);
+    }
     return;
   }
 
@@ -631,9 +637,9 @@ static void brTouch(void* ctx, VM& vm, WindowManager& wm, Window& win,
       }
     } else {
       ObjCls* cls = vm.clsById((uint16_t)st->selClsId);
-      if (cls && isObj(cls->methDict)) {
+      if (cls) {
         TtVec<Oop> keys;
-        vm.dictSortedKeys(cls->methDict, keys);
+        brCollectMethodKeys(cls, st->classSide, vm, keys);
         int idx = st->methScroll + row;
         if (idx >= 0 && idx < (int)keys.size()) {
           st->selMeth = idx;

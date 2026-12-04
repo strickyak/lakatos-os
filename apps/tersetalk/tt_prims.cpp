@@ -14,6 +14,9 @@
 
 namespace tt {
 
+PrimFn findPenPrim(uint16_t clsId, bool isClassSide, const char* selector);
+void   collectPenPrims(uint16_t clsId, bool isClassSide, VM& vm, TtVec<Oop>& ioKeys);
+
 namespace {
 
 // ---------------------------------------------------------------------------
@@ -52,7 +55,7 @@ static TtStr reqStdStr(VM& vm, Oop v, const char* ctx) {
 
 static int32_t reqInt(VM& vm, Oop v, const char* ctx) {
   if (isInt(v)) return asInt30(v);
-  if (isFloat(v)) return static_cast<int32_t>(floor(asFloat(v) + 0.5f));
+  if (isFloat(v)) return static_cast<int32_t>(floorf(asFloat(v) + 0.5f));
   vm.fail("%s expected Num, got <%s>", ctx, vm.toStdString(v).c_str());
   return 0;
 }
@@ -174,11 +177,15 @@ static Oop primDoes(VM& vm, Oop rcvr, const Oop* args, uint8_t) {
   size_t slen = 0;
   const char* s = reqCStr(vm, args[0], "does:", &slen);
   uint32_t sym = vm.internSym(s, slen);
-  return makeBool(vm.lookupMeth(vm.oopClsId(rcvr), sym) != nullptr);
+  bool isClsSide = isObj(rcvr) && objFromOop(rcvr)->format == OBJ_CLS;
+  uint16_t cid = isClsSide ? reinterpret_cast<ObjCls*>(objFromOop(rcvr))->clsId : vm.oopClsId(rcvr);
+  ObjMeth* m = nullptr;
+  PrimFn pf  = nullptr;
+  return makeBool(vm.resolveDispatch(cid, isClsSide, sym, m, pf));
 }
 
 static Oop primNearestInt(VM& vm, Oop rcvr, const Oop*, uint8_t) {
-  return makeInt64OrFloat(static_cast<int64_t>(floor(reqFloat(vm, rcvr, "nearestInt") + 0.5f)));
+  return makeInt64OrFloat(static_cast<int64_t>(floorf(reqFloat(vm, rcvr, "nearestInt") + 0.5f)));
 }
 
 static Oop primMust(VM& vm, Oop rcvr, const Oop*, uint8_t) {
@@ -321,32 +328,8 @@ static Oop primPokeVars(VM& vm, Oop rcvr, const Oop* args, uint8_t) {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Num (Int, Float, NumCls) Primitives
+// 2. Num (Int, Float) Primitives
 // ---------------------------------------------------------------------------
-static Oop scalarBroadcastList(VM& vm, float scalar, ObjList* l, char op, bool scalarLeft) {
-  Oop res = vm.newList(l->len);
-  TempRootGuard rg(vm, res);
-  for (uint32_t i = 0; i < l->len; i++) {
-    float v = reqFloat(vm, l->items[i], "Num/List vector op");
-    float a = scalarLeft ? scalar : v;
-    float b = scalarLeft ? v : scalar;
-    float r = 0.0f;
-    switch (op) {
-      case '+': r = a + b; break;
-      case '-': r = a - b; break;
-      case '*': r = a * b; break;
-      case '/': r = a / b; break;
-    }
-    if (isInt(l->items[i]) && op != '/' && r == floor(r) &&
-        r >= static_cast<float>(kMinInt30) && r <= static_cast<float>(kMaxInt30)) {
-      vm.listAppend(res, makeInt30(static_cast<int32_t>(r)));
-    } else {
-      vm.listAppend(res, vm.makeFloatChecked(r));
-    }
-  }
-  return res;
-}
-
 static Oop primNumAdd(VM& vm, Oop rcvr, const Oop* args, uint8_t) {
   Oop b = args[0];
   if (isInt(rcvr) && isInt(b)) {
@@ -356,7 +339,7 @@ static Oop primNumAdd(VM& vm, Oop rcvr, const Oop* args, uint8_t) {
     return vm.makeFloatChecked(toFloatUnchecked(rcvr) + toFloatUnchecked(b));
   }
   if (isObj(b) && objFromOop(b)->format == OBJ_LIST) {
-    return scalarBroadcastList(vm, toFloatUnchecked(rcvr), reinterpret_cast<ObjList*>(objFromOop(b)), '+', true);
+    return vm.send(b, vm.symAdd, &rcvr, 1);
   }
   return vm.fail("Num + expected Num or List, got <%s>", vm.toStdString(b).c_str());
 }
@@ -369,10 +352,7 @@ static Oop primNumSub(VM& vm, Oop rcvr, const Oop* args, uint8_t) {
   if (isNum(b)) {
     return vm.makeFloatChecked(toFloatUnchecked(rcvr) - toFloatUnchecked(b));
   }
-  if (isObj(b) && objFromOop(b)->format == OBJ_LIST) {
-    return scalarBroadcastList(vm, toFloatUnchecked(rcvr), reinterpret_cast<ObjList*>(objFromOop(b)), '-', true);
-  }
-  return vm.fail("Num - expected Num or List, got <%s>", vm.toStdString(b).c_str());
+  return vm.fail("Num - expected Num, got <%s>", vm.toStdString(b).c_str());
 }
 
 static Oop primNumMul(VM& vm, Oop rcvr, const Oop* args, uint8_t) {
@@ -384,7 +364,7 @@ static Oop primNumMul(VM& vm, Oop rcvr, const Oop* args, uint8_t) {
     return vm.makeFloatChecked(toFloatUnchecked(rcvr) * toFloatUnchecked(b));
   }
   if (isObj(b) && objFromOop(b)->format == OBJ_LIST) {
-    return scalarBroadcastList(vm, toFloatUnchecked(rcvr), reinterpret_cast<ObjList*>(objFromOop(b)), '*', true);
+    return vm.send(b, vm.symMul, &rcvr, 1);
   }
   return vm.fail("Num * expected Num or List, got <%s>", vm.toStdString(b).c_str());
 }
@@ -394,10 +374,7 @@ static Oop primNumDiv(VM& vm, Oop rcvr, const Oop* args, uint8_t) {
   if (isNum(b)) {
     return vm.makeFloatChecked(toFloatUnchecked(rcvr) / toFloatUnchecked(b));
   }
-  if (isObj(b) && objFromOop(b)->format == OBJ_LIST) {
-    return scalarBroadcastList(vm, toFloatUnchecked(rcvr), reinterpret_cast<ObjList*>(objFromOop(b)), '/', true);
-  }
-  return vm.fail("Num / expected Num or List, got <%s>", vm.toStdString(b).c_str());
+  return vm.fail("Num / expected Num, got <%s>", vm.toStdString(b).c_str());
 }
 
 static Oop primNumMod(VM& vm, Oop rcvr, const Oop* args, uint8_t) {
@@ -410,7 +387,7 @@ static Oop primNumMod(VM& vm, Oop rcvr, const Oop* args, uint8_t) {
     return makeInt30(r);
   }
   float fb = reqFloat(vm, b, "Num %");
-  float r  = fmod(toFloatUnchecked(rcvr), fb);
+  float r  = fmodf(toFloatUnchecked(rcvr), fb);
   if (r < 0.0f) r += fb;
   return vm.makeFloatChecked(r);
 }
@@ -457,7 +434,7 @@ static Oop primNumPow(VM& vm, Oop rcvr, const Oop* args, uint8_t) {
     }
   }
   float fb = reqFloat(vm, b, "pow:");
-  return vm.makeFloatChecked(pow(toFloatUnchecked(rcvr), fb));
+  return vm.makeFloatChecked(powf(toFloatUnchecked(rcvr), fb));
 }
 
 static Oop primNumBitAnd(VM& vm, Oop rcvr, const Oop* args, uint8_t) {
@@ -489,10 +466,10 @@ static Oop primNumAbs(VM& vm, Oop rcvr, const Oop*, uint8_t) {
     int64_t v = asInt30(rcvr);
     return makeInt64OrFloat(v < 0 ? -v : v);
   }
-  return vm.makeFloatChecked(fabs(asFloat(rcvr)));
+  return vm.makeFloatChecked(fabsf(asFloat(rcvr)));
 }
 static Oop primNumSqrt(VM& vm, Oop rcvr, const Oop*, uint8_t) {
-  return vm.makeFloatChecked(sqrt(toFloatUnchecked(rcvr)));
+  return vm.makeFloatChecked(sqrtf(toFloatUnchecked(rcvr)));
 }
 static Oop primNumInt(VM&, Oop rcvr, const Oop*, uint8_t) {
   if (isInt(rcvr)) return rcvr;
@@ -500,37 +477,37 @@ static Oop primNumInt(VM&, Oop rcvr, const Oop*, uint8_t) {
 }
 static Oop primNumFloor(VM&, Oop rcvr, const Oop*, uint8_t) {
   if (isInt(rcvr)) return rcvr;
-  return makeInt64OrFloat(static_cast<int64_t>(floor(asFloat(rcvr))));
+  return makeInt64OrFloat(static_cast<int64_t>(floorf(asFloat(rcvr))));
 }
 static Oop primNumCeil(VM&, Oop rcvr, const Oop*, uint8_t) {
   if (isInt(rcvr)) return rcvr;
-  return makeInt64OrFloat(static_cast<int64_t>(ceil(asFloat(rcvr))));
+  return makeInt64OrFloat(static_cast<int64_t>(ceilf(asFloat(rcvr))));
 }
 static Oop primNumRound(VM&, Oop rcvr, const Oop*, uint8_t) {
   if (isInt(rcvr)) return rcvr;
-  return makeInt64OrFloat(static_cast<int64_t>(floor(asFloat(rcvr) + 0.5f)));
+  return makeInt64OrFloat(static_cast<int64_t>(floorf(asFloat(rcvr) + 0.5f)));
 }
 static Oop primNumFloat(VM& vm, Oop rcvr, const Oop*, uint8_t) {
   return vm.makeFloatChecked(toFloatUnchecked(rcvr));
 }
 static Oop primNumSelf(VM&, Oop rcvr, const Oop*, uint8_t) { return rcvr; }
 
-static Oop primNumSin(VM& vm, Oop rcvr, const Oop*, uint8_t)   { return vm.makeFloatChecked(sin(toFloatUnchecked(rcvr))); }
-static Oop primNumCos(VM& vm, Oop rcvr, const Oop*, uint8_t)   { return vm.makeFloatChecked(cos(toFloatUnchecked(rcvr))); }
-static Oop primNumTan(VM& vm, Oop rcvr, const Oop*, uint8_t)   { return vm.makeFloatChecked(tan(toFloatUnchecked(rcvr))); }
-static Oop primNumAsin(VM& vm, Oop rcvr, const Oop*, uint8_t)  { return vm.makeFloatChecked(asin(toFloatUnchecked(rcvr))); }
-static Oop primNumAcos(VM& vm, Oop rcvr, const Oop*, uint8_t)  { return vm.makeFloatChecked(acos(toFloatUnchecked(rcvr))); }
-static Oop primNumAtan(VM& vm, Oop rcvr, const Oop*, uint8_t)  { return vm.makeFloatChecked(atan(toFloatUnchecked(rcvr))); }
+static Oop primNumSin(VM& vm, Oop rcvr, const Oop*, uint8_t)   { return vm.makeFloatChecked(sinf(toFloatUnchecked(rcvr))); }
+static Oop primNumCos(VM& vm, Oop rcvr, const Oop*, uint8_t)   { return vm.makeFloatChecked(cosf(toFloatUnchecked(rcvr))); }
+static Oop primNumTan(VM& vm, Oop rcvr, const Oop*, uint8_t)   { return vm.makeFloatChecked(tanf(toFloatUnchecked(rcvr))); }
+static Oop primNumAsin(VM& vm, Oop rcvr, const Oop*, uint8_t)  { return vm.makeFloatChecked(asinf(toFloatUnchecked(rcvr))); }
+static Oop primNumAcos(VM& vm, Oop rcvr, const Oop*, uint8_t)  { return vm.makeFloatChecked(acosf(toFloatUnchecked(rcvr))); }
+static Oop primNumAtan(VM& vm, Oop rcvr, const Oop*, uint8_t)  { return vm.makeFloatChecked(atanf(toFloatUnchecked(rcvr))); }
 static Oop primNumAtan2(VM& vm, Oop rcvr, const Oop* args, uint8_t) {
-  return vm.makeFloatChecked(atan2(toFloatUnchecked(rcvr), reqFloat(vm, args[0], "atan2:")));
+  return vm.makeFloatChecked(atan2f(toFloatUnchecked(rcvr), reqFloat(vm, args[0], "atan2:")));
 }
-static Oop primNumSinh(VM& vm, Oop rcvr, const Oop*, uint8_t)  { return vm.makeFloatChecked(sinh(toFloatUnchecked(rcvr))); }
-static Oop primNumCosh(VM& vm, Oop rcvr, const Oop*, uint8_t)  { return vm.makeFloatChecked(cosh(toFloatUnchecked(rcvr))); }
-static Oop primNumTanh(VM& vm, Oop rcvr, const Oop*, uint8_t)  { return vm.makeFloatChecked(tanh(toFloatUnchecked(rcvr))); }
-static Oop primNumLn(VM& vm, Oop rcvr, const Oop*, uint8_t)    { return vm.makeFloatChecked(log(toFloatUnchecked(rcvr))); }
-static Oop primNumLog10(VM& vm, Oop rcvr, const Oop*, uint8_t) { return vm.makeFloatChecked(log10(toFloatUnchecked(rcvr))); }
-static Oop primNumLog2(VM& vm, Oop rcvr, const Oop*, uint8_t)  { return vm.makeFloatChecked(log2(toFloatUnchecked(rcvr))); }
-static Oop primNumExp(VM& vm, Oop rcvr, const Oop*, uint8_t)   { return vm.makeFloatChecked(exp(toFloatUnchecked(rcvr))); }
+static Oop primNumSinh(VM& vm, Oop rcvr, const Oop*, uint8_t)  { return vm.makeFloatChecked(sinhf(toFloatUnchecked(rcvr))); }
+static Oop primNumCosh(VM& vm, Oop rcvr, const Oop*, uint8_t)  { return vm.makeFloatChecked(coshf(toFloatUnchecked(rcvr))); }
+static Oop primNumTanh(VM& vm, Oop rcvr, const Oop*, uint8_t)  { return vm.makeFloatChecked(tanhf(toFloatUnchecked(rcvr))); }
+static Oop primNumLn(VM& vm, Oop rcvr, const Oop*, uint8_t)    { return vm.makeFloatChecked(logf(toFloatUnchecked(rcvr))); }
+static Oop primNumLog10(VM& vm, Oop rcvr, const Oop*, uint8_t) { return vm.makeFloatChecked(log10f(toFloatUnchecked(rcvr))); }
+static Oop primNumLog2(VM& vm, Oop rcvr, const Oop*, uint8_t)  { return vm.makeFloatChecked(log2f(toFloatUnchecked(rcvr))); }
+static Oop primNumExp(VM& vm, Oop rcvr, const Oop*, uint8_t)   { return vm.makeFloatChecked(expf(toFloatUnchecked(rcvr))); }
 
 
 static Oop primNumChr(VM& vm, Oop rcvr, const Oop*, uint8_t) {
@@ -801,7 +778,7 @@ static Oop primStrToNum(VM& vm, Oop rcvr, const Oop*, uint8_t) {
     }
   }
   char* endf = nullptr;
-  float fv = (float)strtod(p, &endf);
+  float fv = strtof(p, &endf);
   if (!endf || endf == p) vm.fail("Cannot parse Str <%s> as Num", s->chars);
   while (*endf && tt_isspace(*endf)) endf++;
   if (*endf != '\0') vm.fail("Cannot parse Str <%s> as Num", s->chars);
@@ -844,15 +821,6 @@ static Oop primStrExplode(VM& vm, Oop rcvr, const Oop*, uint8_t) {
   return res;
 }
 
-static Oop primStrBytes(VM& vm, Oop rcvr, const Oop*, uint8_t) {
-  auto* s = reinterpret_cast<ObjStr*>(objFromOop(rcvr));
-  TtStr str(s->chars, s->hdr.size);
-  return vm.newBytes(reinterpret_cast<const uint8_t*>(str.data()), str.size());
-}
-
-
-
-
 static Oop primStrIdx(VM& vm, Oop rcvr, const Oop* args, uint8_t) {
   auto* s = reinterpret_cast<ObjStr*>(objFromOop(rcvr));
   TtStr sub = reqStdStr(vm, args[0], "Str idx:");
@@ -860,7 +828,6 @@ static Oop primStrIdx(VM& vm, Oop rcvr, const Oop* args, uint8_t) {
   size_t pos = hay.find(sub);
   return (pos == TtStr::npos) ? makeInt30(-1) : makeInt30(static_cast<int32_t>(pos));
 }
-
 
 static Oop primStrMatchP(VM& vm, Oop rcvr, const Oop* args, uint8_t) {
   auto* s = reinterpret_cast<ObjStr*>(objFromOop(rcvr));
@@ -877,109 +844,6 @@ static Oop primStrMatch(VM& vm, Oop rcvr, const Oop* args, uint8_t) {
   Oop lst = vm.newList(1);
   vm.listAppend(lst, vm.newStr(pat.c_str(), pat.size()));
   return lst;
-}
-
-// Buf
-static Oop primBufClsNew(VM& vm, Oop, const Oop*, uint8_t) { return vm.newBuf(); }
-static Oop primBufClsAp(VM& vm, Oop, const Oop* args, uint8_t) {
-  TtStr s = vm.toStdString(args[0]);
-  return vm.newBuf(s.data(), s.size());
-}
-static Oop primBufAp(VM& vm, Oop rcvr, const Oop* args, uint8_t) {
-  TtStr s = vm.toStdString(args[0]);
-  auto* b = reinterpret_cast<ObjBuf*>(objFromOop(rcvr));
-  if (b->len + s.size() + 1u > b->cap) {
-    uint32_t newCap = b->cap * 2u;
-    while (newCap < b->len + s.size() + 1u) newCap *= 2u;
-    b->data = static_cast<char*>(vm.reallocExternal(b->data, b->cap, newCap));
-    b->cap  = newCap;
-  }
-  if (!s.empty()) memcpy(b->data + b->len, s.data(), s.size());
-  b->len += static_cast<uint32_t>(s.size());
-  b->data[b->len] = '\0';
-  return rcvr;
-}
-static Oop primBufLen(VM&, Oop rcvr, const Oop*, uint8_t) {
-  return makeInt30(static_cast<int32_t>(reinterpret_cast<ObjBuf*>(objFromOop(rcvr))->len));
-}
-static Oop primBufClear(VM&, Oop rcvr, const Oop*, uint8_t) {
-  auto* b = reinterpret_cast<ObjBuf*>(objFromOop(rcvr));
-  b->len = 0;
-  if (b->data) b->data[0] = '\0';
-  return rcvr;
-}
-
-// Bytes
-static Oop primBytesClsImplode(VM& vm, Oop, const Oop* args, uint8_t) {
-  ObjList* l = reqList(vm, args[0], "Bytes implode:");
-  TtVec<uint8_t> buf(l->len);
-  for (uint32_t i = 0; i < l->len; i++) {
-    buf[i] = static_cast<uint8_t>(reqInt(vm, l->items[i], "Bytes implode:") & 0xFF);
-  }
-  return vm.newBytes(buf.data(), buf.size());
-}
-static Oop primBytesLen(VM&, Oop rcvr, const Oop*, uint8_t) {
-  return makeInt30(static_cast<int32_t>(objFromOop(rcvr)->size));
-}
-static Oop primBytesAt(VM& vm, Oop rcvr, const Oop* args, uint8_t) {
-  auto* b = reinterpret_cast<ObjBytes*>(objFromOop(rcvr));
-  int32_t len = static_cast<int32_t>(b->hdr.size);
-  int32_t idx = reqInt(vm, args[0], "Bytes at:");
-  if (idx < 0) idx += len;
-  if (idx < 0 || idx >= len) vm.fail("Bytes index %d out of range", idx);
-  return makeInt30(b->bytes[idx]);
-}
-static Oop primBytesHeadN(VM& vm, Oop rcvr, const Oop* args, uint8_t) {
-  auto* b = reinterpret_cast<ObjBytes*>(objFromOop(rcvr));
-  int32_t n = reqInt(vm, args[0], "Bytes head:");
-  if (n <= 0) return vm.newBytes(nullptr, 0);
-  uint32_t take = (static_cast<uint32_t>(n) < b->hdr.size) ? static_cast<uint32_t>(n) : b->hdr.size;
-  TtVec<uint8_t> tmp(b->bytes, b->bytes + take);
-  return vm.newBytes(tmp.data(), tmp.size());
-}
-static Oop primBytesTailN(VM& vm, Oop rcvr, const Oop* args, uint8_t) {
-  auto* b = reinterpret_cast<ObjBytes*>(objFromOop(rcvr));
-  int32_t n = reqInt(vm, args[0], "Bytes tail:");
-  if (n <= 0) return vm.newBytes(nullptr, 0);
-  uint32_t take = (static_cast<uint32_t>(n) < b->hdr.size) ? static_cast<uint32_t>(n) : b->hdr.size;
-  TtVec<uint8_t> tmp(b->bytes + (b->hdr.size - take), b->bytes + b->hdr.size);
-  return vm.newBytes(tmp.data(), tmp.size());
-}
-static Oop primBytesCutTo(VM& vm, Oop rcvr, const Oop* args, uint8_t) {
-  auto* b = reinterpret_cast<ObjBytes*>(objFromOop(rcvr));
-  int32_t len = static_cast<int32_t>(b->hdr.size);
-  int32_t p = reqInt(vm, args[0], "Bytes cut:to:");
-  int32_t q = reqInt(vm, args[1], "Bytes cut:to:");
-  if (p < 0) p += len;
-  if (q < 0) q += len;
-  if (p < 0) p = 0;
-  if (q > len) q = len;
-  if (q <= p) return vm.newBytes(nullptr, 0);
-  TtVec<uint8_t> tmp(b->bytes + p, b->bytes + q);
-  return vm.newBytes(tmp.data(), tmp.size());
-}
-static Oop primBytesCutLen(VM& vm, Oop rcvr, const Oop* args, uint8_t) {
-  auto* b = reinterpret_cast<ObjBytes*>(objFromOop(rcvr));
-  int32_t len = static_cast<int32_t>(b->hdr.size);
-  int32_t p = reqInt(vm, args[0], "Bytes cut:len:");
-  int32_t n = reqInt(vm, args[1], "Bytes cut:len:");
-  if (p < 0) p += len;
-  if (p < 0) p = 0;
-  if (n <= 0 || p >= len) return vm.newBytes(nullptr, 0);
-  if (p + n > len) n = len - p;
-  TtVec<uint8_t> tmp(b->bytes + p, b->bytes + p + n);
-  return vm.newBytes(tmp.data(), tmp.size());
-}
-static Oop primBytesExplode(VM& vm, Oop rcvr, const Oop*, uint8_t) {
-  auto* b = reinterpret_cast<ObjBytes*>(objFromOop(rcvr));
-  TtVec<uint8_t> tmp(b->bytes, b->bytes + b->hdr.size);
-  Oop res = vm.newList(static_cast<uint32_t>(tmp.size()));
-  auto* l = reinterpret_cast<ObjList*>(objFromOop(res));
-  for (size_t i = 0; i < tmp.size(); i++) {
-    l->items[i] = makeInt30(static_cast<int8_t>(tmp[i]));  // TTA signed -128..127
-  }
-  l->len = static_cast<uint32_t>(tmp.size());
-  return res;
 }
 
 // ---------------------------------------------------------------------------
@@ -1165,82 +1029,18 @@ static Oop primListFlat(VM& vm, Oop rcvr, const Oop*, uint8_t) {
   return dest;
 }
 
-
-
-
-static void implodeRec(VM& vm, Oop v, TtStr& out, int depth) {
-  if (depth > 32) return;
-  if (isNum(v)) {
-    out.push_back(static_cast<char>(reqInt(vm, v, "implode") & 0xFF));
-  } else if (isChar(v)) {
-    out.push_back(static_cast<char>(asChar(v) & 0xFF));
-  } else if (isObj(v) && objFromOop(v)->format == OBJ_LIST) {
-    auto* l = reinterpret_cast<ObjList*>(objFromOop(v));
-    for (uint32_t i = 0; i < l->len; i++) implodeRec(vm, l->items[i], out, depth + 1);
-  } else {
-    out += vm.toStdString(v);
-  }
-}
-
-static Oop primListImplode(VM& vm, Oop rcvr, const Oop*, uint8_t) {
+static Oop primListJoinSep(VM& vm, Oop rcvr, const Oop* args, uint8_t) {
+  TtStr sep = reqStdStr(vm, args[0], "List join:");
+  TempRootGuard rg(vm, rcvr);
+  auto* l = reinterpret_cast<ObjList*>(objFromOop(rcvr));
   TtStr out;
-  implodeRec(vm, rcvr, out, 0);
-  return vm.newStr(out.data(), out.size());
-}
-
-// Vector Math on List: +, -, *, /, abs, unit, dot: (scalar!), mul: (elementwise!), cross:
-static Oop listVecOp(VM& vm, Oop rcvr, Oop rhs, char op) {
-  auto* a = reinterpret_cast<ObjList*>(objFromOop(rcvr));
-  if (isNum(rhs)) {
-    return scalarBroadcastList(vm, toFloatUnchecked(rhs), a, op, false);
-  }
-  ObjList* b = reqList(vm, rhs, "List vector op");
-  uint32_t n = (a->len < b->len) ? a->len : b->len;
-  TtVec<Oop> ai(a->items, a->items + n);
-  TtVec<Oop> bi(b->items, b->items + n);
-  Oop res = vm.newList(n);
-  TempRootGuard rg(vm, res);
+  uint32_t n = l->len;
   for (uint32_t i = 0; i < n; i++) {
-    float va = reqFloat(vm, ai[i], "List vector op");
-    float vb = reqFloat(vm, bi[i], "List vector op");
-    float r  = 0.0f;
-    switch (op) {
-      case '+': r = va + vb; break;
-      case '-': r = va - vb; break;
-      case '*': r = va * vb; break;
-      case '/': r = va / vb; break;
-    }
-    if (isInt(ai[i]) && isInt(bi[i]) && op != '/' && r == floor(r) &&
-        r >= static_cast<float>(kMinInt30) && r <= static_cast<float>(kMaxInt30)) {
-      vm.listAppend(res, makeInt30(static_cast<int32_t>(r)));
-    } else {
-      vm.listAppend(res, vm.makeFloatChecked(r));
-    }
+    if (i > 0 && !sep.empty()) out += sep;
+    l = reinterpret_cast<ObjList*>(objFromOop(rcvr));
+    out += vm.toStdString(l->items[i]);
   }
-  return res;
-}
-
-static Oop primListAdd(VM& vm, Oop rcvr, const Oop* args, uint8_t) { return listVecOp(vm, rcvr, args[0], '+'); }
-static Oop primListSub(VM& vm, Oop rcvr, const Oop* args, uint8_t) { return listVecOp(vm, rcvr, args[0], '-'); }
-static Oop primListMul(VM& vm, Oop rcvr, const Oop* args, uint8_t) { return listVecOp(vm, rcvr, args[0], '*'); }
-static Oop primListDiv(VM& vm, Oop rcvr, const Oop* args, uint8_t) { return listVecOp(vm, rcvr, args[0], '/'); }
-
-
-
-// Scalar inner product (fixing TTA's elementwise `dot:` surprise!)
-
-static Oop primListCross(VM& vm, Oop rcvr, const Oop* args, uint8_t) {
-  auto* a = reinterpret_cast<ObjList*>(objFromOop(rcvr));
-  ObjList* b = reqList(vm, args[0], "List cross:");
-  if (a->len != 3 || b->len != 3) vm.fail("List cross: requires two 3-element Lists");
-  float ax = reqFloat(vm, a->items[0], "cross:"), ay = reqFloat(vm, a->items[1], "cross:"), az = reqFloat(vm, a->items[2], "cross:");
-  float bx = reqFloat(vm, b->items[0], "cross:"), by = reqFloat(vm, b->items[1], "cross:"), bz = reqFloat(vm, b->items[2], "cross:");
-  Oop out[3] = {
-    vm.makeFloatChecked(ay * bz - az * by),
-    vm.makeFloatChecked(az * bx - ax * bz),
-    vm.makeFloatChecked(ax * by - ay * bx),
-  };
-  return vm.newListFrom(out, 3);
+  return vm.newStr(out.data(), out.size());
 }
 
 // ---------------------------------------------------------------------------
@@ -1399,36 +1199,65 @@ static Oop primClsDefVars(VM& vm, Oop rcvr, const Oop* args, uint8_t) {
   return rcvr;
 }
 
-static Oop primClsMeths(VM& vm, Oop rcvr, const Oop*, uint8_t) {
-  auto* c = reinterpret_cast<ObjCls*>(objFromOop(rcvr));
-  auto* md = reinterpret_cast<ObjDict*>(objFromOop(c->methDict));
-  Oop out = vm.newDict(md->len * 2u + 4u);
+static Oop buildClassMethDict(VM& vm, ObjCls* c, bool isClsSide) {
+  TtVec<Oop> primKeys;
+  collectClassPrims(c->clsId, isClsSide, vm, primKeys);
+  Oop uDict = isClsSide ? c->clsMethDict : c->instMethDict;
+  uint32_t est = static_cast<uint32_t>(primKeys.size()) +
+                 (isObj(uDict) ? reinterpret_cast<ObjDict*>(objFromOop(uDict))->len : 0u);
+  Oop out = vm.newDict(est * 2u + 4u);
   TempRootGuard rg(vm, out);
-  for (uint32_t i = 0; i < md->cap; i++) {
-    Oop k = md->entries[i].key;
-    if (k == kOopNull || k == kOopSuper) continue;
-    Oop m = md->entries[i].val;
-    if (isSym(k)) {
-      vm.dictPut(out, vm.newStr(vm.symCStr(asSym(k))), m);
-    } else {
-      vm.dictPut(out, k, m);
+  Oop primTag = vm.newStr("(primitive)");
+  rg.push(primTag);
+  for (size_t i = 0; i < primKeys.size(); i++) {
+    vm.dictPut(out, vm.newStr(vm.symCStr(asSym(primKeys[i]))), primTag);
+  }
+  uDict = isClsSide ? c->clsMethDict : c->instMethDict;
+  if (isObj(uDict)) {
+    auto* md = reinterpret_cast<ObjDict*>(objFromOop(uDict));
+    if (md->entries) {
+      for (uint32_t i = 0; i < md->cap; i++) {
+        Oop k = md->entries[i].key;
+        if (k == kOopNull || k == kOopSuper) continue;
+        Oop m = md->entries[i].val;
+        vm.dictPut(out, isSym(k) ? vm.newStr(vm.symCStr(asSym(k))) : k, m);
+      }
     }
   }
   return out;
+}
+
+static Oop primClsMeths(VM& vm, Oop rcvr, const Oop*, uint8_t) {
+  return buildClassMethDict(vm, reinterpret_cast<ObjCls*>(objFromOop(rcvr)), false);
+}
+
+static Oop primClsClsMeths(VM& vm, Oop rcvr, const Oop*, uint8_t) {
+  return buildClassMethDict(vm, reinterpret_cast<ObjCls*>(objFromOop(rcvr)), true);
 }
 
 static Oop primClsAt(VM& vm, Oop rcvr, const Oop* args, uint8_t) {
   auto* c = reinterpret_cast<ObjCls*>(objFromOop(rcvr));
   size_t slen = 0;
   const char* s = reqCStr(vm, args[0], "Cls>>at:", &slen);
-  return vm.dictGet(c->methDict, makeSym(vm.internSym(s, slen)));
+  Oop key = makeSym(vm.internSym(s, slen));
+  Oop m = vm.dictGet(c->instMethDict, key);
+  if (isObj(m)) return m;
+  return vm.dictGet(c->clsMethDict, key);
 }
 
 static Oop primClsDefC(VM& vm, Oop rcvr, const Oop* args, uint8_t) {
   auto* c = reinterpret_cast<ObjCls*>(objFromOop(rcvr));
   TtStr sel  = reqStdStr(vm, args[0], "def:c:");
   TtStr code = reqStdStr(vm, args[1], "def:c:");
-  vm.addUsrMeth(c, sel.c_str(), "", code.data(), code.size(), false, true);
+  vm.addUsrMeth(c, false, sel.c_str(), "", code.data(), code.size(), false, true);
+  return rcvr;
+}
+
+static Oop primClsClsDefC(VM& vm, Oop rcvr, const Oop* args, uint8_t) {
+  auto* c = reinterpret_cast<ObjCls*>(objFromOop(rcvr));
+  TtStr sel  = reqStdStr(vm, args[0], "clsDef:c:");
+  TtStr code = reqStdStr(vm, args[1], "clsDef:c:");
+  vm.addUsrMeth(c, true, sel.c_str(), "", code.data(), code.size(), false, true);
   return rcvr;
 }
 
@@ -1437,7 +1266,7 @@ static Oop primClsDefMeth4(VM& vm, Oop rcvr, const Oop* args, uint8_t) {
   TtStr sel  = reqStdStr(vm, args[0], "defMeth:a:d:c:");
   TtStr abbr = isNil(args[1]) ? "" : reqStdStr(vm, args[1], "defMeth:a:d:c:");
   TtStr code = reqStdStr(vm, args[3], "defMeth:a:d:c:");
-  vm.addUsrMeth(c, sel.c_str(), abbr.c_str(), code.data(), code.size(), false, true);
+  vm.addUsrMeth(c, false, sel.c_str(), abbr.c_str(), code.data(), code.size(), false, true);
   return rcvr;
 }
 
@@ -1702,7 +1531,7 @@ struct JsonParser {
       int64_t iv = tt_strtoll(numStr.c_str(), nullptr, 10);
       if (iv >= kMinInt30 && iv <= kMaxInt30) return makeInt30(static_cast<int32_t>(iv));
     }
-    return vm.makeFloatChecked((float)strtod(numStr.c_str(), nullptr));
+    return vm.makeFloatChecked(strtof(numStr.c_str(), nullptr));
   }
 
   Oop parseArr() {
@@ -1756,54 +1585,6 @@ static Oop primJsonDe(VM& vm, Oop, const Oop* args, uint8_t) {
   TtStr src = reqStdStr(vm, args[0], "Json de:");
   JsonParser jp{vm, src.data(), src.size(), 0};
   return jp.parseVal();
-}
-
-static Oop primHexEn(VM& vm, Oop, const Oop* args, uint8_t) {
-  static const char kHex[] = "0123456789abcdef";
-  const uint8_t* ptr = nullptr;
-  size_t len = 0;
-  TtStr tmp;
-  if (isObj(args[0]) && objFromOop(args[0])->format == OBJ_BYTES) {
-    auto* b = reinterpret_cast<ObjBytes*>(objFromOop(args[0]));
-    ptr = b->bytes;
-    len = b->hdr.size;
-  } else {
-    tmp = reqStdStr(vm, args[0], "Hex en:");
-    ptr = reinterpret_cast<const uint8_t*>(tmp.data());
-    len = tmp.size();
-  }
-  TtStr out(len * 2u, '\0');
-  for (size_t i = 0; i < len; i++) {
-    out[2 * i]     = kHex[ptr[i] >> 4];
-    out[2 * i + 1] = kHex[ptr[i] & 0x0Fu];
-  }
-  return vm.newStr(out.data(), out.size());
-}
-
-static int hexNibble(char c) {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-  return -1;
-}
-
-static Oop primHexDe(VM& vm, Oop, const Oop* args, uint8_t) {
-  TtStr src = reqStdStr(vm, args[0], "Hex de:");
-  TtVec<uint8_t> bytes;
-  int hi = -1;
-  for (char c : src) {
-    if (tt_isspace(c)) continue;
-    int v = hexNibble(c);
-    if (v < 0) vm.fail("Hex de: invalid hex char '%c'", c);
-    if (hi < 0) {
-      hi = v;
-    } else {
-      bytes.push_back(static_cast<uint8_t>((hi << 4) | v));
-      hi = -1;
-    }
-  }
-  if (hi >= 0) vm.fail("Hex de: odd number of hex digits");
-  return vm.newBytes(bytes.data(), bytes.size());
 }
 
 // ---------------------------------------------------------------------------
@@ -1870,25 +1651,13 @@ static Oop primSysFail(VM& vm, Oop, const Oop*, uint8_t) {
 static Oop primSysFail1(VM& vm, Oop, const Oop* args, uint8_t) {
   return vm.fail("%s", vm.toStdString(args[0]).c_str());
 }
-static Oop primSysStateDiff(VM& vm, Oop, const Oop*, uint8_t) {
-  TtStr diff = serializeClassState(vm);
-  return vm.newStr(diff.data(), diff.size());
-}
-static Oop primSysSaveState(VM& vm, Oop, const Oop* args, uint8_t) {
-  TtStr nm = reqStdStr(vm, args[0], "Sys saveState:");
-  TtStr resolved, err;
-  if (!saveClassState(vm, nm.c_str(), &resolved, &err)) {
-    vm.fail("Sys saveState: %s", err.c_str());
-  }
-  return vm.newStr(resolved.data(), resolved.size());
-}
 static Oop primClsIsPrimordial(VM&, Oop rcvr, const Oop*, uint8_t) {
   auto* c = reinterpret_cast<ObjCls*>(objFromOop(rcvr));
   return makeBool(c->isPrimordial != 0);
 }
 static Oop primMethIsPrimordial(VM&, Oop rcvr, const Oop*, uint8_t) {
   auto* m = reinterpret_cast<ObjMeth*>(objFromOop(rcvr));
-  return makeBool(m->isPrimordial);
+  return makeBool(m->isPrimordial != 0);
 }
 
 static TtStr normalizeFilePath(VM& vm, const TtStr& p) {
@@ -1999,257 +1768,308 @@ static Oop primFileRun(VM& vm, Oop, const Oop* args, uint8_t) {
 }  // namespace
 
 // ---------------------------------------------------------------------------
-// Master Registration of Built-in Core Primitives
+// Static .rodata Table of Built-in Core Primitives (Zero Boot Heap Cost)
 // ---------------------------------------------------------------------------
-void installCorePrimitives(VM& vm) {
+static const PrimEntry kCorePrims[] = {
   // 1. Ur & Obj
-  vm.addPrim(CLS_UR,  "cls",        "",         primCls);
-  vm.addPrim(CLS_UR,  "str",        "",         primStr);
-  vm.addPrim(CLS_UR,  "repr",       "",         primRepr);
-  vm.addPrim(CLS_UR,  "truth",      "",         primTruth);
-  vm.addPrim(CLS_UR,  "hash",       "",         primHash);
-  vm.addPrim(CLS_UR,  "equals:",    "",         primEquals);
-  vm.addPrim(CLS_UR,  "does:",      "respondsTo:", primDoes);
-  vm.addPrim(CLS_UR,  "peekVars",   "",         primPeekVars);
-  vm.addPrim(CLS_UR,  "pokeVars:",  "",         primPokeVars);
+  {CLS_UR,  0, 0, "cls",          primCls},
+  {CLS_UR,  0, 0, "str",          primStr},
+  {CLS_UR,  0, 0, "repr",         primRepr},
+  {CLS_UR,  0, 0, "truth",        primTruth},
+  {CLS_UR,  0, 0, "hash",         primHash},
+  {CLS_UR,  0, 0, "equals:",      primEquals},
+  {CLS_UR,  0, 0, "does:",        primDoes},
+  {CLS_UR,  0, 0, "respondsTo:",  primDoes},
+  {CLS_UR,  0, 0, "peekVars",     primPeekVars},
+  {CLS_UR,  0, 0, "pokeVars:",    primPokeVars},
 
-  vm.addPrim(CLS_OBJ, "is:",        "",         primIs);
-  vm.addPrim(CLS_OBJ, "null",       "",         primNull);
-  vm.addPrim(CLS_OBJ, "isa:",       "",         primIsa);
-  vm.addPrim(CLS_OBJ, "sysHash",    "",         primSysHash);
-  vm.addPrim(CLS_OBJ, "not",        "",         primNot);
-  vm.addPrim(CLS_OBJ, "==",         "eq:",      primEquals);
-  vm.addPrim(CLS_OBJ, "!=",         "ne:",      primNe);
-  vm.addPrim(CLS_OBJ, "<",          "lt:",      primLt);
-  vm.addPrim(CLS_OBJ, "<=",         "le:",      primLe);
-  vm.addPrim(CLS_OBJ, ">",          "gt:",      primGt);
-  vm.addPrim(CLS_OBJ, ">=",         "ge:",      primGe);
-  vm.addPrim(CLS_OBJ, "nearestInt", "",         primNearestInt);
-  vm.addPrim(CLS_OBJ, "must",       "",         primMust);
-  vm.addPrim(CLS_OBJ, "must:",      "",         primMust1);
-  vm.addPrim(CLS_OBJ, "cant",       "",         primCant);
-  vm.addPrim(CLS_OBJ, "cant:",      "",         primCant1);
-  vm.addPrim(CLS_OBJ, "err",        "",         primErr);
-  vm.addPrim(CLS_OBJ, "err:",       "",         primErr1);
-  vm.addPrim(CLS_OBJ, "say",        "",         primSay);
-  vm.addPrim(CLS_OBJ, "say:",       "",         primSay1);
-  vm.addPrim(CLS_OBJ, "eval:",      "",         primEval);
-  vm.addPrim(CLS_OBJ, "eval:arg:",  "",         primEval1);
-  vm.addPrim(CLS_OBJ, "eval:arg:arg:", "",      primEval2);
-  vm.addPrim(CLS_OBJ, "send:",      "",         primSend);
-  vm.addPrim(CLS_OBJ, "send:arg:",  "",         primSend1);
-  vm.addPrim(CLS_OBJ, "apply:args:","send:args:", primApplyArgs);
+  {CLS_OBJ, 0, 0, "is:",          primIs},
+  {CLS_OBJ, 0, 0, "null",         primNull},
+  {CLS_OBJ, 0, 0, "isa:",         primIsa},
+  {CLS_OBJ, 0, 0, "sysHash",      primSysHash},
+  {CLS_OBJ, 0, 0, "not",          primNot},
+  {CLS_OBJ, 0, 0, "==",           primEquals},
+  {CLS_OBJ, 0, 0, "eq:",          primEquals},
+  {CLS_OBJ, 0, 0, "!=",           primNe},
+  {CLS_OBJ, 0, 0, "ne:",          primNe},
+  {CLS_OBJ, 0, 0, "<",            primLt},
+  {CLS_OBJ, 0, 0, "lt:",          primLt},
+  {CLS_OBJ, 0, 0, "<=",           primLe},
+  {CLS_OBJ, 0, 0, "le:",          primLe},
+  {CLS_OBJ, 0, 0, ">",            primGt},
+  {CLS_OBJ, 0, 0, "gt:",          primGt},
+  {CLS_OBJ, 0, 0, ">=",           primGe},
+  {CLS_OBJ, 0, 0, "ge:",          primGe},
+  {CLS_OBJ, 0, 0, "nearestInt",   primNearestInt},
+  {CLS_OBJ, 0, 0, "must",         primMust},
+  {CLS_OBJ, 0, 0, "must:",        primMust1},
+  {CLS_OBJ, 0, 0, "cant",         primCant},
+  {CLS_OBJ, 0, 0, "cant:",        primCant1},
+  {CLS_OBJ, 0, 0, "err",          primErr},
+  {CLS_OBJ, 0, 0, "err:",         primErr1},
+  {CLS_OBJ, 0, 0, "say",          primSay},
+  {CLS_OBJ, 0, 0, "say:",         primSay1},
+  {CLS_OBJ, 0, 0, "eval:",        primEval},
+  {CLS_OBJ, 0, 0, "eval:arg:",    primEval1},
+  {CLS_OBJ, 0, 0, "eval:arg:arg:",primEval2},
+  {CLS_OBJ, 0, 0, "send:",        primSend},
+  {CLS_OBJ, 0, 0, "send:arg:",    primSend1},
+  {CLS_OBJ, 0, 0, "apply:args:",  primApplyArgs},
+  {CLS_OBJ, 0, 0, "send:args:",   primApplyArgs},
 
-  // 2. Num & NumCls
-  vm.addPrim(CLS_NUM, "+",          "",         primNumAdd);
-  vm.addPrim(CLS_NUM, "-",          "",         primNumSub);
-  vm.addPrim(CLS_NUM, "*",          "",         primNumMul);
-  vm.addPrim(CLS_NUM, "/",          "",         primNumDiv);
-  vm.addPrim(CLS_NUM, "%",          "",         primNumMod);
-  vm.addPrim(CLS_NUM, "idiv:",      "",         primNumIdiv);
-  vm.addPrim(CLS_NUM, "imod:",      "",         primNumImod);
-  vm.addPrim(CLS_NUM, "pow:",       "",         primNumPow);
-  vm.addPrim(CLS_NUM, "&",          "",         primNumBitAnd);
-  vm.addPrim(CLS_NUM, "|",          "",         primNumBitOr);
-  vm.addPrim(CLS_NUM, "^",          "",         primNumBitXor);
-  vm.addPrim(CLS_NUM, "<<",         "shl:",     primNumShl);
-  vm.addPrim(CLS_NUM, ">>",         "shr:",     primNumShr);
-  vm.addPrim(CLS_NUM, "neg",        "",         primNumNeg);
-  vm.addPrim(CLS_NUM, "abs",        "",         primNumAbs);
-  vm.addPrim(CLS_NUM, "sqrt",       "",         primNumSqrt);
-  vm.addPrim(CLS_NUM, "int",        "trunc",    primNumInt);
-  vm.addPrim(CLS_NUM, "floor",      "",         primNumFloor);
-  vm.addPrim(CLS_NUM, "ceil",       "",         primNumCeil);
-  vm.addPrim(CLS_NUM, "round",      "",         primNumRound);
-  vm.addPrim(CLS_NUM, "float",      "",         primNumFloat);
-  vm.addPrim(CLS_NUM, "num",        "",         primNumSelf);
-  vm.addPrim(CLS_NUM, "sin",        "",         primNumSin);
-  vm.addPrim(CLS_NUM, "cos",        "",         primNumCos);
-  vm.addPrim(CLS_NUM, "tan",        "",         primNumTan);
-  vm.addPrim(CLS_NUM, "asin",       "",         primNumAsin);
-  vm.addPrim(CLS_NUM, "acos",       "",         primNumAcos);
-  vm.addPrim(CLS_NUM, "atan",       "",         primNumAtan);
-  vm.addPrim(CLS_NUM, "atan2:",     "",         primNumAtan2);
-  vm.addPrim(CLS_NUM, "sinh",       "",         primNumSinh);
-  vm.addPrim(CLS_NUM, "cosh",       "",         primNumCosh);
-  vm.addPrim(CLS_NUM, "tanh",       "",         primNumTanh);
-  vm.addPrim(CLS_NUM, "ln",         "log",      primNumLn);
-  vm.addPrim(CLS_NUM, "log10",      "",         primNumLog10);
-  vm.addPrim(CLS_NUM, "log2",       "",         primNumLog2);
-  vm.addPrim(CLS_NUM, "exp",        "",         primNumExp);
-  vm.addPrim(CLS_NUM, "chr",        "",         primNumChr);
-  vm.addPrim(CLS_NUM, "char",       "",         primNumChar);
-  vm.addPrim(CLS_NUM, "fmt:",       "",         primNumFmt);
-  vm.addPrim(CLS_NUM, "range",      "",         primNumRange);
+  // 2. Num (instance & class-side)
+  {CLS_NUM, 0, 0, "+",            primNumAdd},
+  {CLS_NUM, 0, 0, "-",            primNumSub},
+  {CLS_NUM, 0, 0, "*",            primNumMul},
+  {CLS_NUM, 0, 0, "/",            primNumDiv},
+  {CLS_NUM, 0, 0, "%",            primNumMod},
+  {CLS_NUM, 0, 0, "idiv:",        primNumIdiv},
+  {CLS_NUM, 0, 0, "imod:",        primNumImod},
+  {CLS_NUM, 0, 0, "pow:",         primNumPow},
+  {CLS_NUM, 0, 0, "&",            primNumBitAnd},
+  {CLS_NUM, 0, 0, "|",            primNumBitOr},
+  {CLS_NUM, 0, 0, "^",            primNumBitXor},
+  {CLS_NUM, 0, 0, "<<",           primNumShl},
+  {CLS_NUM, 0, 0, "shl:",         primNumShl},
+  {CLS_NUM, 0, 0, ">>",           primNumShr},
+  {CLS_NUM, 0, 0, "shr:",         primNumShr},
+  {CLS_NUM, 0, 0, "neg",          primNumNeg},
+  {CLS_NUM, 0, 0, "abs",          primNumAbs},
+  {CLS_NUM, 0, 0, "sqrt",         primNumSqrt},
+  {CLS_NUM, 0, 0, "int",          primNumInt},
+  {CLS_NUM, 0, 0, "trunc",        primNumInt},
+  {CLS_NUM, 0, 0, "floor",        primNumFloor},
+  {CLS_NUM, 0, 0, "ceil",         primNumCeil},
+  {CLS_NUM, 0, 0, "round",        primNumRound},
+  {CLS_NUM, 0, 0, "float",        primNumFloat},
+  {CLS_NUM, 0, 0, "num",          primNumSelf},
+  {CLS_NUM, 0, 0, "sin",          primNumSin},
+  {CLS_NUM, 0, 0, "cos",          primNumCos},
+  {CLS_NUM, 0, 0, "tan",          primNumTan},
+  {CLS_NUM, 0, 0, "asin",         primNumAsin},
+  {CLS_NUM, 0, 0, "acos",         primNumAcos},
+  {CLS_NUM, 0, 0, "atan",         primNumAtan},
+  {CLS_NUM, 0, 0, "atan2:",       primNumAtan2},
+  {CLS_NUM, 0, 0, "sinh",         primNumSinh},
+  {CLS_NUM, 0, 0, "cosh",         primNumCosh},
+  {CLS_NUM, 0, 0, "tanh",         primNumTanh},
+  {CLS_NUM, 0, 0, "ln",           primNumLn},
+  {CLS_NUM, 0, 0, "log",          primNumLn},
+  {CLS_NUM, 0, 0, "log10",        primNumLog10},
+  {CLS_NUM, 0, 0, "log2",         primNumLog2},
+  {CLS_NUM, 0, 0, "exp",          primNumExp},
+  {CLS_NUM, 0, 0, "chr",          primNumChr},
+  {CLS_NUM, 0, 0, "char",         primNumChar},
+  {CLS_NUM, 0, 0, "fmt:",         primNumFmt},
+  {CLS_NUM, 0, 0, "range",        primNumRange},
+  {CLS_NUM, 1, 0, "rand",         primNumClsRand},
+  {CLS_NUM, 1, 0, "rand:",        primNumClsRand1},
+  {CLS_NUM, 1, 0, "seed:",        primNumClsSeed},
 
-  vm.addPrim(CLS_NUM_CLS, "rand",   "",         primNumClsRand);
-  vm.addPrim(CLS_NUM_CLS, "rand:",  "",         primNumClsRand1);
-  vm.addPrim(CLS_NUM_CLS, "seed:",  "",         primNumClsSeed);
+  // 3. Char
+  {CLS_CHAR, 1, 0, "new:",        primCharClsNew},
+  {CLS_CHAR, 0, 0, "ord",         primCharOrd},
+  {CLS_CHAR, 0, 0, "int",         primCharOrd},
+  {CLS_CHAR, 0, 0, "chr",         primCharStr},
+  {CLS_CHAR, 0, 0, "isAlpha",     primCharIsAlpha},
+  {CLS_CHAR, 0, 0, "isDigit",     primCharIsDigit},
+  {CLS_CHAR, 0, 0, "isSpace",     primCharIsSpace},
+  {CLS_CHAR, 0, 0, "upper",       primCharUpper},
+  {CLS_CHAR, 0, 0, "upp",         primCharUpper},
+  {CLS_CHAR, 0, 0, "lower",       primCharLower},
+  {CLS_CHAR, 0, 0, "low",         primCharLower},
 
-  // 3. Char & CharCls
-  vm.addPrim(CLS_CHAR_CLS, "new:",  "",         primCharClsNew);
-  vm.addPrim(CLS_CHAR, "ord",       "int",      primCharOrd);
-  vm.addPrim(CLS_CHAR, "chr",       "",         primCharStr);
-  vm.addPrim(CLS_CHAR, "isAlpha",   "",         primCharIsAlpha);
-  vm.addPrim(CLS_CHAR, "isDigit",   "",         primCharIsDigit);
-  vm.addPrim(CLS_CHAR, "isSpace",   "",         primCharIsSpace);
-  vm.addPrim(CLS_CHAR, "upper",     "upp",      primCharUpper);
-  vm.addPrim(CLS_CHAR, "lower",     "low",      primCharLower);
+  // 4. Str
+  {CLS_STR, 1, 0, "new",          primStrClsNew},
+  {CLS_STR, 0, 0, "length",       primStrLen},
+  {CLS_STR, 0, 0, "len",          primStrLen},
+  {CLS_STR, 0, 0, "at:",          primStrAt},
+  {CLS_STR, 0, 0, "charAt:",      primStrCharAt},
+  {CLS_STR, 0, 0, "cut:to:",      primStrCutTo},
+  {CLS_STR, 0, 0, "sub:to:",      primStrCutTo},
+  {CLS_STR, 0, 0, "slice:to:",    primStrCutTo},
+  {CLS_STR, 0, 0, "cut:len:",     primStrCutLen},
+  {CLS_STR, 0, 0, "sub:len:",     primStrCutLen},
+  {CLS_STR, 0, 0, "append:",      primStrAppend},
+  {CLS_STR, 0, 0, "ap:",          primStrAppend},
+  {CLS_STR, 0, 0, "+",            primStrAppend},
+  {CLS_STR, 0, 0, "*",            primStrRepeat},
+  {CLS_STR, 0, 0, "split:",       primStrSplit},
+  {CLS_STR, 0, 0, "trimWhite",    primStrTrim},
+  {CLS_STR, 0, 0, "trimw",        primStrTrim},
+  {CLS_STR, 0, 0, "trim",         primStrTrim},
+  {CLS_STR, 0, 0, "strip",        primStrTrim},
+  {CLS_STR, 0, 0, "lower",        primStrLower},
+  {CLS_STR, 0, 0, "low",          primStrLower},
+  {CLS_STR, 0, 0, "upper",        primStrUpper},
+  {CLS_STR, 0, 0, "upp",          primStrUpper},
+  {CLS_STR, 0, 0, "toNumber",     primStrToNum},
+  {CLS_STR, 0, 0, "num",          primStrToNum},
+  {CLS_STR, 0, 0, "ord",          primStrOrd},
+  {CLS_STR, 0, 0, "char",         primStrChar},
+  {CLS_STR, 0, 0, "chars",        primStrChars},
+  {CLS_STR, 0, 0, "explode",      primStrExplode},
+  {CLS_STR, 0, 0, "idx:",         primStrIdx},
+  {CLS_STR, 0, 0, "find:",        primStrIdx},
+  {CLS_STR, 0, 0, "matchp:",      primStrMatchP},
+  {CLS_STR, 0, 0, "match:",       primStrMatch},
 
-  // 4. Str, Buf, Bytes
-  vm.addPrim(CLS_STR_CLS, "new",    "",         primStrClsNew);
-  vm.addPrim(CLS_STR, "length",     "len",      primStrLen);
-  vm.addPrim(CLS_STR, "at:",        "",         primStrAt);
-  vm.addPrim(CLS_STR, "charAt:",    "",         primStrCharAt);
-  vm.addPrim(CLS_STR, "cut:to:",    "sub:to:",  primStrCutTo);
-  vm.addPrim(CLS_STR, "slice:to:",  "",         primStrCutTo);
-  vm.addPrim(CLS_STR, "cut:len:",   "sub:len:", primStrCutLen);
-  vm.addPrim(CLS_STR, "append:",    "ap:",      primStrAppend);
-  vm.addPrim(CLS_STR, "+",          "",         primStrAppend);
-  vm.addPrim(CLS_STR, "*",          "",         primStrRepeat);
-  vm.addPrim(CLS_STR, "split:",     "",         primStrSplit);
-  vm.addPrim(CLS_STR, "trimWhite",  "trimw",    primStrTrim);
-  vm.addPrim(CLS_STR, "trim",       "strip",    primStrTrim);
-  vm.addPrim(CLS_STR, "lower",      "low",      primStrLower);
-  vm.addPrim(CLS_STR, "upper",      "upp",      primStrUpper);
-  vm.addPrim(CLS_STR, "toNumber",   "num",      primStrToNum);
-  vm.addPrim(CLS_STR, "ord",        "",         primStrOrd);
-  vm.addPrim(CLS_STR, "char",       "",         primStrChar);
-  vm.addPrim(CLS_STR, "chars",      "",         primStrChars);
-  vm.addPrim(CLS_STR, "explode",    "",         primStrExplode);
-  vm.addPrim(CLS_STR, "bytes",      "",         primStrBytes);
-  vm.addPrim(CLS_STR, "idx:",       "find:",    primStrIdx);
-  vm.addPrim(CLS_STR, "matchp:",    "",         primStrMatchP);
-  vm.addPrim(CLS_STR, "match:",     "",         primStrMatch);
+  // 5. List
+  {CLS_LIST, 1, 0, "new",         primListClsNew},
+  {CLS_LIST, 1, 0, "append:",     primListClsAp},
+  {CLS_LIST, 1, 0, "ap:",         primListClsAp},
+  {CLS_LIST, 0, 0, "len",         primListLen},
+  {CLS_LIST, 0, 0, "length",      primListLen},
+  {CLS_LIST, 0, 0, "at:",         primListAt},
+  {CLS_LIST, 0, 0, "at:put:",     primListAtPut},
+  {CLS_LIST, 0, 0, "at:p:",       primListAtPut},
+  {CLS_LIST, 0, 0, "wrapAt:",     primListWrapAt},
+  {CLS_LIST, 0, 0, "wrapAt:put:", primListWrapAtPut},
+  {CLS_LIST, 0, 0, "wrapAt:p:",   primListWrapAtPut},
+  {CLS_LIST, 0, 0, "append:",     primListAp},
+  {CLS_LIST, 0, 0, "ap:",         primListAp},
+  {CLS_LIST, 0, 0, "push:",       primListAp},
+  {CLS_LIST, 0, 0, "pop",         primListPop},
+  {CLS_LIST, 0, 0, "pop:",        primListPopAt},
+  {CLS_LIST, 0, 0, "ins:at:",     primListInsAt},
+  {CLS_LIST, 0, 0, "insert:at:",  primListInsAt},
+  {CLS_LIST, 0, 0, "rem:",        primListRem},
+  {CLS_LIST, 0, 0, "remove:",     primListRem},
+  {CLS_LIST, 0, 0, "cut:to:",     primListCutTo},
+  {CLS_LIST, 0, 0, "slice:to:",   primListCutTo},
+  {CLS_LIST, 0, 0, "cut:len:",    primListCutLen},
+  {CLS_LIST, 0, 0, "clear",       primListClear},
+  {CLS_LIST, 0, 0, "sort",        primListSort},
+  {CLS_LIST, 0, 0, "sorted",      primListSorted},
+  {CLS_LIST, 0, 0, "flat",        primListFlat},
+  {CLS_LIST, 0, 0, "join:",       primListJoinSep},
 
-  vm.addPrim(CLS_BUF_CLS, "new",    "",         primBufClsNew);
-  vm.addPrim(CLS_BUF_CLS, "append:","ap:",      primBufClsAp);
-  vm.addPrim(CLS_BUF, "append:",    "ap:",      primBufAp);
-  vm.addPrim(CLS_BUF, "len",        "",         primBufLen);
-  vm.addPrim(CLS_BUF, "clear",      "",         primBufClear);
-
-  vm.addPrim(CLS_BYTES_CLS, "implode:", "imp:", primBytesClsImplode);
-  vm.addPrim(CLS_BYTES, "len",      "length",   primBytesLen);
-  vm.addPrim(CLS_BYTES, "at:",      "",         primBytesAt);
-  vm.addPrim(CLS_BYTES, "head:",    "",         primBytesHeadN);
-  vm.addPrim(CLS_BYTES, "tail:",    "",         primBytesTailN);
-  vm.addPrim(CLS_BYTES, "cut:to:",  "",         primBytesCutTo);
-  vm.addPrim(CLS_BYTES, "cut:len:", "",         primBytesCutLen);
-  vm.addPrim(CLS_BYTES, "explode",  "",         primBytesExplode);
-
-
-  // 5. Pythonic List (aliased Vec)
-  vm.addPrim(CLS_LIST_CLS, "new",   "",         primListClsNew);
-  vm.addPrim(CLS_LIST_CLS, "append:", "ap:",    primListClsAp);
-  vm.addPrim(CLS_LIST, "len",       "length",   primListLen);
-  vm.addPrim(CLS_LIST, "at:",       "",         primListAt);
-  vm.addPrim(CLS_LIST, "at:put:",   "at:p:",    primListAtPut);
-  vm.addPrim(CLS_LIST, "wrapAt:",   "",         primListWrapAt);
-  vm.addPrim(CLS_LIST, "wrapAt:put:", "wrapAt:p:", primListWrapAtPut);
-  vm.addPrim(CLS_LIST, "append:",   "ap:",      primListAp);
-  vm.addPrim(CLS_LIST, "push:",     "",         primListAp);
-  vm.addPrim(CLS_LIST, "pop",       "",         primListPop);
-  vm.addPrim(CLS_LIST, "pop:",      "",         primListPopAt);
-  vm.addPrim(CLS_LIST, "ins:at:",   "insert:at:", primListInsAt);
-  vm.addPrim(CLS_LIST, "rem:",      "remove:",  primListRem);
-  vm.addPrim(CLS_LIST, "cut:to:",   "slice:to:",primListCutTo);
-  vm.addPrim(CLS_LIST, "cut:len:",  "",         primListCutLen);
-  vm.addPrim(CLS_LIST, "clear",     "",         primListClear);
-  vm.addPrim(CLS_LIST, "sort",      "",         primListSort);
-  vm.addPrim(CLS_LIST, "sorted",    "",         primListSorted);
-  vm.addPrim(CLS_LIST, "flat",      "",         primListFlat);
-  vm.addPrim(CLS_LIST, "implode",   "imp",      primListImplode);
-  vm.addPrim(CLS_LIST, "+",         "add:",     primListAdd);
-  vm.addPrim(CLS_LIST, "-",         "sub:",     primListSub);
-  vm.addPrim(CLS_LIST, "*",         "mul:",     primListMul);
-  vm.addPrim(CLS_LIST, "scale:",    "",         primListMul);
-  vm.addPrim(CLS_LIST, "/",         "",         primListDiv);
-  vm.addPrim(CLS_LIST, "cross:",    "",         primListCross);
-
-  // 6. Pythonic Dict
-  vm.addPrim(CLS_DICT_CLS, "new",   "",         primDictClsNew);
-  vm.addPrim(CLS_DICT, "len",       "length",   primDictLen);
-  vm.addPrim(CLS_DICT, "at:",       "",         primDictAt);
-  vm.addPrim(CLS_DICT, "at:put:",   "at:p:",    primDictAtPut);
-  vm.addPrim(CLS_DICT, "has:",      "",         primDictHas);
-  vm.addPrim(CLS_DICT, "keys",      "dir",      primDictKeys);
-  vm.addPrim(CLS_DICT, "vals",      "values",   primDictVals);
-  vm.addPrim(CLS_DICT, "items",     "pairs",    primDictItems);
-  vm.addPrim(CLS_DICT, "del:",      "pop:",     primDictDel);
-  vm.addPrim(CLS_DICT, "clear",     "",         primDictClear);
+  // 6. Dict
+  {CLS_DICT, 1, 0, "new",         primDictClsNew},
+  {CLS_DICT, 0, 0, "len",         primDictLen},
+  {CLS_DICT, 0, 0, "length",      primDictLen},
+  {CLS_DICT, 0, 0, "at:",         primDictAt},
+  {CLS_DICT, 0, 0, "at:put:",     primDictAtPut},
+  {CLS_DICT, 0, 0, "at:p:",       primDictAtPut},
+  {CLS_DICT, 0, 0, "has:",        primDictHas},
+  {CLS_DICT, 0, 0, "keys",        primDictKeys},
+  {CLS_DICT, 0, 0, "dir",         primDictKeys},
+  {CLS_DICT, 0, 0, "vals",        primDictVals},
+  {CLS_DICT, 0, 0, "values",      primDictVals},
+  {CLS_DICT, 0, 0, "items",       primDictItems},
+  {CLS_DICT, 0, 0, "pairs",       primDictItems},
+  {CLS_DICT, 0, 0, "del:",        primDictDel},
+  {CLS_DICT, 0, 0, "pop:",        primDictDel},
+  {CLS_DICT, 0, 0, "clear",       primDictClear},
 
   // 7. Blk
-  vm.addPrim(CLS_BLK, "value",      "",         primBlkValue);
-  vm.addPrim(CLS_BLK, "value:",     "",         primBlkValue1);
-  vm.addPrim(CLS_BLK, "value:value:", "",       primBlkValue2);
-  vm.addPrim(CLS_BLK, "storeAtParam0:", "",     primBlkStoreP0);
-  vm.addPrim(CLS_BLK, "storeAtParam:value:", "", primBlkStoreKV);
+  {CLS_BLK,  0, 0, "value",              primBlkValue},
+  {CLS_BLK,  0, 0, "value:",             primBlkValue1},
+  {CLS_BLK,  0, 0, "value:value:",       primBlkValue2},
+  {CLS_BLK,  0, 0, "storeAtParam0:",     primBlkStoreP0},
+  {CLS_BLK,  0, 0, "storeAtParam:value:",primBlkStoreKV},
 
   // 8. Cls, Meth, Frame, Usr
-  vm.addPrim(CLS_CLS_CLS, "all",    "",         primClsClsAll);
-  vm.addPrim(CLS_CLS_CLS, "at:",    "",         primClsClsAt);
-  vm.addPrim(CLS_CLS, "name",       "",         primClsName);
-  vm.addPrim(CLS_CLS, "superCls",   "sup",      primClsSuper);
-  vm.addPrim(CLS_CLS, "subs",       "",         primClsSubs);
-  vm.addPrim(CLS_CLS, "defSub:",    "",         primClsDefSub);
-  vm.addPrim(CLS_CLS, "vars",       "",         primClsVars);
-  vm.addPrim(CLS_CLS, "defVars:",   "vars:",    primClsDefVars);
-  vm.addPrim(CLS_CLS, "meths",      "allMeths", primClsMeths);
-  vm.addPrim(CLS_CLS, "at:",        "",         primClsAt);
-  vm.addPrim(CLS_CLS, "def:c:",     "",         primClsDefC);
-  vm.addPrim(CLS_CLS, "defineMethod:abbrev:doc:code:", "defMeth:a:d:c:", primClsDefMeth4);
-  vm.addPrim(CLS_CLS, "trace:",     "",         primClsTrace);
-  vm.addPrim(CLS_CLS, "isPrimordial","",        primClsIsPrimordial);
+  {CLS_CLS,  1, 0, "all",         primClsClsAll},
+  {CLS_CLS,  1, 0, "at:",         primClsClsAt},
+  {CLS_CLS,  0, 0, "name",        primClsName},
+  {CLS_CLS,  0, 0, "superCls",    primClsSuper},
+  {CLS_CLS,  0, 0, "sup",         primClsSuper},
+  {CLS_CLS,  0, 0, "subs",        primClsSubs},
+  {CLS_CLS,  0, 0, "defSub:",     primClsDefSub},
+  {CLS_CLS,  0, 0, "vars",        primClsVars},
+  {CLS_CLS,  0, 0, "defVars:",    primClsDefVars},
+  {CLS_CLS,  0, 0, "vars:",       primClsDefVars},
+  {CLS_CLS,  0, 0, "meths",       primClsMeths},
+  {CLS_CLS,  0, 0, "allMeths",    primClsMeths},
+  {CLS_CLS,  0, 0, "clsMeths",    primClsClsMeths},
+  {CLS_CLS,  0, 0, "at:",         primClsAt},
+  {CLS_CLS,  0, 0, "def:c:",      primClsDefC},
+  {CLS_CLS,  0, 0, "clsDef:c:",   primClsClsDefC},
+  {CLS_CLS,  0, 0, "defineMethod:abbrev:doc:code:", primClsDefMeth4},
+  {CLS_CLS,  0, 0, "defMeth:a:d:c:", primClsDefMeth4},
+  {CLS_CLS,  0, 0, "trace:",      primClsTrace},
+  {CLS_CLS,  0, 0, "isPrimordial",primClsIsPrimordial},
 
-  vm.addPrim(CLS_METH, "onCls",     "",         primMethOnCls);
-  vm.addPrim(CLS_METH, "name",      "",         primMethName);
-  vm.addPrim(CLS_METH, "abbrev",    "",         primMethAbbrev);
-  vm.addPrim(CLS_METH, "doc",       "",         primMethDoc);
-  vm.addPrim(CLS_METH, "isPrimordial","",       primMethIsPrimordial);
-  vm.addPrim(CLS_METH, "applyFrame:receiver:args:", "", primMethApply);
-  vm.addPrim(CLS_USR_METH, "src",   "",         primUsrMethSrc);
+  {CLS_METH,     0, 0, "onCls",                     primMethOnCls},
+  {CLS_METH,     0, 0, "name",                      primMethName},
+  {CLS_METH,     0, 0, "abbrev",                    primMethAbbrev},
+  {CLS_METH,     0, 0, "doc",                       primMethDoc},
+  {CLS_METH,     0, 0, "isPrimordial",              primMethIsPrimordial},
+  {CLS_METH,     0, 0, "applyFrame:receiver:args:", primMethApply},
+  {CLS_USR_METH, 0, 0, "src",                       primUsrMethSrc},
 
-  vm.addPrim(CLS_FRAME, "prevFrame","",         primFramePrev);
-  vm.addPrim(CLS_FRAME, "receiver", "",         primFrameRcvr);
-  vm.addPrim(CLS_FRAME, "level",    "",         primFrameLevel);
+  {CLS_FRAME, 0, 0, "prevFrame",  primFramePrev},
+  {CLS_FRAME, 0, 0, "receiver",   primFrameRcvr},
+  {CLS_FRAME, 0, 0, "level",      primFrameLevel},
 
-  vm.addPrim(CLS_USR_CLS, "new",    "",         primUsrClsNew);
-  vm.addPrim(CLS_USR_CLS, "find:",  "",         primUsrClsFind);
-  vm.addPrim(CLS_USR, "oid",        "omention", primUsrOid);
-  vm.addPrim(CLS_USR, "oname",      "",         primUsrOname);
-  vm.addPrim(CLS_USR, "opath",      "",         primUsrOpath);
+  {CLS_USR,  1, 0, "new",         primUsrClsNew},
+  {CLS_USR,  1, 0, "find:",       primUsrClsFind},
+  {CLS_USR,  0, 0, "oid",         primUsrOid},
+  {CLS_USR,  0, 0, "omention",    primUsrOid},
+  {CLS_USR,  0, 0, "oname",       primUsrOname},
+  {CLS_USR,  0, 0, "opath",       primUsrOpath},
 
-  // 9. Json & Hex
-  vm.addPrim(CLS_JSON_CLS, "en:",   "",         primJsonEn);
-  vm.addPrim(CLS_JSON_CLS, "de:",   "",         primJsonDe);
-  vm.addPrim(CLS_HEX_CLS,  "en:",   "",         primHexEn);
-  vm.addPrim(CLS_HEX_CLS,  "de:",   "",         primHexDe);
+  // 9. Json
+  {CLS_JSON, 1, 0, "en:",         primJsonEn},
+  {CLS_JSON, 1, 0, "de:",         primJsonDe},
 
   // 10. Sys & File
-  vm.addPrim(CLS_SYS_CLS, "millis", "",         primSysMillis);
-  vm.addPrim(CLS_SYS_CLS, "secs",   "",         primSysSecs);
-  vm.addPrim(CLS_SYS_CLS, "sleep:", "",         primSysSleep);
-  vm.addPrim(CLS_SYS_CLS, "said",   "",         primSysSaid);
-  vm.addPrim(CLS_SYS_CLS, "find:",  "",         primSysFind);
-  vm.addPrim(CLS_SYS_CLS, "worldName", "",      primSysWorldName);
-  vm.addPrim(CLS_SYS_CLS, "worldFileName", "",  primSysWorldFile);
-  vm.addPrim(CLS_SYS_CLS, "gc",     "",         primSysGc);
-  vm.addPrim(CLS_SYS_CLS, "freeMem","",         primSysFreeMem);
-  vm.addPrim(CLS_SYS_CLS, "usedMem","",         primSysUsedMem);
-  vm.addPrim(CLS_SYS_CLS, "fail",   "",         primSysFail);
-  vm.addPrim(CLS_SYS_CLS, "fail:",  "",         primSysFail1);
-  vm.addPrim(CLS_SYS_CLS, "stateDiff", "",      primSysStateDiff);
-  vm.addPrim(CLS_SYS_CLS, "saveState:", "",     primSysSaveState);
+  {CLS_SYS,  1, 0, "millis",        primSysMillis},
+  {CLS_SYS,  1, 0, "secs",          primSysSecs},
+  {CLS_SYS,  1, 0, "sleep:",        primSysSleep},
+  {CLS_SYS,  1, 0, "said",          primSysSaid},
+  {CLS_SYS,  1, 0, "find:",         primSysFind},
+  {CLS_SYS,  1, 0, "worldName",     primSysWorldName},
+  {CLS_SYS,  1, 0, "worldFileName", primSysWorldFile},
+  {CLS_SYS,  1, 0, "gc",            primSysGc},
+  {CLS_SYS,  1, 0, "freeMem",       primSysFreeMem},
+  {CLS_SYS,  1, 0, "usedMem",       primSysUsedMem},
+  {CLS_SYS,  1, 0, "fail",          primSysFail},
+  {CLS_SYS,  1, 0, "fail:",         primSysFail1},
 
-  vm.addPrim(CLS_FILE_CLS, "dir",   "",         primFileDir);
-  vm.addPrim(CLS_FILE_CLS, "dir:",  "",         primFileDir1);
-  vm.addPrim(CLS_FILE_CLS, "exists:","",        primFileExists);
-  vm.addPrim(CLS_FILE_CLS, "read:", "",         primFileRead);
-  vm.addPrim(CLS_FILE_CLS, "write:value:", "save:data:", primFileWrite);
-  vm.addPrim(CLS_FILE_CLS, "append:value:","",  primFileAppend);
-  vm.addPrim(CLS_FILE_CLS, "delete:","",        primFileDelete);
-  vm.addPrim(CLS_FILE_CLS, "load:", "",         primFileLoad);
-  vm.addPrim(CLS_FILE_CLS, "run:",  "",         primFileRun);
+  {CLS_FILE, 1, 0, "dir",           primFileDir},
+  {CLS_FILE, 1, 0, "dir:",          primFileDir1},
+  {CLS_FILE, 1, 0, "exists:",       primFileExists},
+  {CLS_FILE, 1, 0, "read:",         primFileRead},
+  {CLS_FILE, 1, 0, "write:value:",  primFileWrite},
+  {CLS_FILE, 1, 0, "save:data:",    primFileWrite},
+  {CLS_FILE, 1, 0, "append:value:", primFileAppend},
+  {CLS_FILE, 1, 0, "delete:",       primFileDelete},
+  {CLS_FILE, 1, 0, "load:",         primFileLoad},
+  {CLS_FILE, 1, 0, "run:",          primFileRun},
+};
+
+PrimFn findCorePrim(uint16_t clsId, bool isClassSide, const char* selector) {
+  uint8_t wantSide = isClassSide ? 1u : 0u;
+  for (size_t i = 0; i < sizeof(kCorePrims) / sizeof(kCorePrims[0]); i++) {
+    const PrimEntry& e = kCorePrims[i];
+    if (e.clsId == clsId && e.isClassSide == wantSide && tt_strcasecmp(e.name, selector) == 0) {
+      return e.fn;
+    }
+  }
+  if (clsId == CLS_PEN || clsId == CLS_BMP || clsId == CLS_WIN) {
+    return findPenPrim(clsId, isClassSide, selector);
+  }
+  return nullptr;
+}
+
+void collectClassPrims(uint16_t clsId, bool isClassSide, VM& vm, TtVec<Oop>& ioKeys) {
+  uint8_t wantSide = isClassSide ? 1u : 0u;
+  for (size_t i = 0; i < sizeof(kCorePrims) / sizeof(kCorePrims[0]); i++) {
+    const PrimEntry& e = kCorePrims[i];
+    if (e.clsId == clsId && e.isClassSide == wantSide) {
+      Oop sym = makeSym(vm.internSym(e.name));
+      bool dup = false;
+      for (size_t k = 0; k < ioKeys.size(); k++) {
+        if (ioKeys[k] == sym) { dup = true; break; }
+      }
+      if (!dup) ioKeys.push_back(sym);
+    }
+  }
+  if (clsId == CLS_PEN || clsId == CLS_BMP || clsId == CLS_WIN) {
+    collectPenPrims(clsId, isClassSide, vm, ioKeys);
+  }
 }
 
 }  // namespace tt
