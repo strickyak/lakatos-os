@@ -26,13 +26,13 @@ const (
 	COLS   = 52
 
 	KB_Y      = 120
-	KB_ROWS   = 6
+	KB_ROWS   = 4
 	KB_COLS   = 11
 	KEY_W     = 29
-	KEY_H     = 20
+	KEY_H     = 30
 	KB_LEFT_X = 1
 
-	// 1-Byte Custom APL Character Codes (0x80..0x8E)
+	// 1-Byte Custom APL Character Codes (0x80..0x92)
 	CH_HBAR  = 0x80 // ¯ high minus (negative numeric constant prefix)
 	CH_TIMES = 0x81 // × multiply / signum
 	CH_DIV   = 0x82 // ÷ APL division sign (dot-bar-dot)
@@ -48,26 +48,33 @@ const (
 	CH_JOT   = 0x8C // ∘ jot / small circle (outer product ∘.f)
 	CH_BS    = 0x8D // ⌫ backspace key icon
 	CH_LAMP  = 0x8E // ⍝ comment lamp
+	CH_TRN   = 0x8F // ⍉ transpose (circle overstrike backslash)
+	CH_REVH  = 0x90 // ⌽ horizontal reverse / rotate (circle overstrike stile)
+	CH_REVV  = 0x91 // ⊖ vertical reverse / rotate (circle overstrike bar)
+	CH_MODE  = 0x92 // [APL] / [ABC] keyboard plane toggle
 
 	// Internal Primitive Operator IDs
-	OP_NONE   = 0
-	OP_ADD    = 1  // +
-	OP_SUB    = 2  // -
-	OP_MUL    = 3  // ×
-	OP_DIV    = 4  // ÷
-	OP_RES    = 5  // ∣
-	OP_POW    = 6  // *
-	OP_EQ     = 7  // =
-	OP_NE     = 8  // ≠
-	OP_LT     = 9  // <
-	OP_LE     = 10 // ≤
-	OP_GT     = 11 // >
-	OP_GE     = 12 // ≥
-	OP_RHO    = 13 // ⍴
-	OP_IOTA   = 14 // ⍳
+	OP_NONE  = 0
+	OP_ADD   = 1  // +
+	OP_SUB   = 2  // -
+	OP_MUL   = 3  // ×
+	OP_DIV   = 4  // ÷
+	OP_RES   = 5  // ∣
+	OP_POW   = 6  // *
+	OP_EQ    = 7  // =
+	OP_NE    = 8  // ≠
+	OP_LT    = 9  // <
+	OP_LE    = 10 // ≤
+	OP_GT    = 11 // >
+	OP_GE    = 12 // ≥
+	OP_RHO   = 13 // ⍴
+	OP_IOTA  = 14 // ⍳
 	OP_COMMA  = 15 // ,
-	OP_SLASH  = 16 // / (dyadic compress)
+	OP_SLASH  = 16 // / (dyadic compress / replicate)
 	OP_BSLASH = 17 // \ (dyadic expand)
+	OP_TRN    = 18 // ⍉ (monadic & dyadic transpose)
+	OP_REVH  = 19 // ⌽ (horizontal reverse / rotate along last axis)
+	OP_REVV  = 20 // ⊖ (vertical reverse / rotate along first axis)
 
 	// Array & Pool Capacities (sized for ESP32 DRAM1 LCode arena alongside Wi-Fi)
 	MAX_RANK     = 4
@@ -176,7 +183,7 @@ const (
 // Global State (kept well within LCode's 96-global limit & ~48 KB DRAM1 arena)
 // ============================================================================
 
-var aplGlyphBits [128]byte
+var aplGlyphBits [160]byte
 var glyphPix [192]uint16
 
 var valUsed [64]byte
@@ -200,11 +207,7 @@ var fnArity [16]byte
 var fnHasRes [16]byte
 var fnLocCnt [16]byte
 var fnLineCnt [16]byte
-var fnName [192]byte
-var fnRes [192]byte
-var fnLhs [192]byte
-var fnRhs [192]byte
-var fnLocNames [768]byte
+var fnNames [1536]byte // 16 * 8 * 12: [0]=name, [1]=res, [2]=lhs, [3]=rhs, [4..7]=locals
 var fnLineIdx [256]int16
 var linePoolUsed [48]byte
 var linePool [2496]byte // 48 * 52
@@ -221,6 +224,7 @@ var editBuf [56]byte
 var editLen int = 0
 var editCur int = 0
 var kbVisible int = 1
+var kbPage int = 0
 var isEvaluating int = 0
 var wsName [16]byte
 
@@ -267,7 +271,7 @@ var colWidths [32]byte
 var fileIoBuf [2048]byte
 var fsEntries [880]byte
 var pathBuf [64]byte
-var kbMap [66]byte
+var kbMap [88]byte
 var lastClickMs int = -1000
 
 var wsIoPos int = 0
@@ -279,85 +283,27 @@ var wsReadLen int = 0
 // Glyph Bitmaps, Keyboard Map & Byte Helpers
 // ============================================================================
 
-func setGlyphPair(code int, lo4 uint, hi4 uint) {
-	b := (code - 0x80) * 8
-	aplGlyphBits[b+0] = byte(lo4 & 0xFF)
-	aplGlyphBits[b+1] = byte((lo4 >> 8) & 0xFF)
-	aplGlyphBits[b+2] = byte((lo4 >> 16) & 0xFF)
-	aplGlyphBits[b+3] = byte((lo4 >> 24) & 0xFF)
-	aplGlyphBits[b+4] = byte(hi4 & 0xFF)
-	aplGlyphBits[b+5] = byte((hi4 >> 8) & 0xFF)
-	aplGlyphBits[b+6] = byte((hi4 >> 16) & 0xFF)
-	aplGlyphBits[b+7] = byte((hi4 >> 24) & 0xFF)
-}
-
 func initAplGlyphsAndKeyboard() {
-	// 5x8 active pixel box (bit4=col0..bit0=col4, center=0x04; rows 0..7, center=row3)
-	setGlyphPair(CH_HBAR, 0x0000001F, 0x00000000)  // ¯ high minus (row 0)
-	setGlyphPair(CH_TIMES, 0x040A1100, 0x0000110A) // × cross
-	setGlyphPair(CH_DIV, 0x1F000400, 0x00000400)   // ÷ APL division (dot row1, bar row3, dot row5)
-	setGlyphPair(CH_STILE, 0x04040404, 0x04040404) // ∣ APL residue stile (full 8px vertical bar)
-	setGlyphPair(CH_RHO, 0x11110E00, 0x1010101E)   // ⍴ rho
-	setGlyphPair(CH_IOTA, 0x04040C00, 0x00030404)  // ⍳ iota
-	setGlyphPair(CH_LARR, 0x1F080400, 0x00000408)  // ← left arrow
-	setGlyphPair(CH_RARR, 0x1F020400, 0x00000402)  // → right arrow
-	setGlyphPair(CH_DEL, 0x0A111F00, 0x0004040A)   // ∇ DEL
-	setGlyphPair(CH_NE, 0x041F0200, 0x0000081F)    // ≠ not equal
-	setGlyphPair(CH_LE, 0x04080402, 0x001F0002)    // ≤ less or equal
-	setGlyphPair(CH_GE, 0x04020408, 0x001F0008)    // ≥ greater or equal
-	setGlyphPair(CH_JOT, 0x110E0000, 0x00000E11)   // ∘ jot / small circle
-	setGlyphPair(CH_BS, 0x1A0D0700, 0x0000070D)    // ⌫ backspace
-	setGlyphPair(CH_LAMP, 0x11150E00, 0x00110A0E)  // ⍝ lamp
-
-	// Row 0: ⍴ ⍳ + - × ÷ ∣ / \ ← →
-	kbMap[0] = CH_RHO
-	kbMap[1] = CH_IOTA
-	kbMap[2] = '+'
-	kbMap[3] = '-'
-	kbMap[4] = CH_TIMES
-	kbMap[5] = CH_DIV
-	kbMap[6] = CH_STILE
-	kbMap[7] = '/'
-	kbMap[8] = '\\'
-	kbMap[9] = CH_LARR
-	kbMap[10] = CH_RARR
-	// Row 1: = ≠ < ≤ > ≥ ( ) ; , ∇
-	kbMap[11] = '='
-	kbMap[12] = CH_NE
-	kbMap[13] = '<'
-	kbMap[14] = CH_LE
-	kbMap[15] = '>'
-	kbMap[16] = CH_GE
-	kbMap[17] = '('
-	kbMap[18] = ')'
-	kbMap[19] = ';'
-	kbMap[20] = ','
-	kbMap[21] = CH_DEL
-	// Row 2: 1 2 3 4 5 6 7 8 9 0 ¯
+	// 18 glyphs (0x80..0x91) * 8 rows packed as byte('<' + row5bit)
+	gStr := "[<<<<<<<<MF@FM<<<@<[<@<<@@@@@@@@<JMMZLLL<H@@@@?<<@D[D@<<<@>[>@<<<[MFF@@<<>[@[D<<>@D@><[<D@>@D<[<<<JMMJ<<<CIVIC<<<JQMJFM<LJUQOJ=<@JQQQJ@<<JM[MJ<<"
 	var i int
-	for i = 0; i < 9; i = i + 1 {
-		kbMap[22+i] = byte('1' + i)
+	var ch int
+	for i = 0; i < 144; i = i + 1 {
+		aplGlyphBits[i] = byte(int(gStr[i]) - 60)
 	}
-	kbMap[31] = '0'
-	kbMap[32] = CH_HBAR
-	// Rows 3..5: QWERTY + [ ] ⌫ ∘ . SPC EXE
-	row3 := "QWERTYUIOP["
-	row4 := "ASDFGHJKL]"
-	row5 := "ZXCVBNM"
-	for i = 0; i < 11; i = i + 1 {
-		kbMap[33+i] = byte(row3[i])
+	// Two 4x11 keyboard planes (0=Digits+Alpha, 1=APL+Punct); 'a'..'s'->0x80..0x92, 'y'->'\\', 'z'->'\n'
+	kStr := "1234567890aQWERTYUIOPgASDFGHJKL)nsZXCVBNM  z+-bcd*/yghief,pqrm.ao;=j<k>l()[]nsss      zz"
+	for i = 0; i < 88; i = i + 1 {
+		ch = int(kStr[i])
+		if ch == 'z' {
+			ch = '\n'
+		} else if ch == 'y' {
+			ch = '\\'
+		} else if ch >= 'a' && ch <= 's' {
+			ch = 0x80 + (ch - 'a')
+		}
+		kbMap[i] = byte(ch)
 	}
-	for i = 0; i < 10; i = i + 1 {
-		kbMap[44+i] = byte(row4[i])
-	}
-	kbMap[54] = CH_BS
-	for i = 0; i < 7; i = i + 1 {
-		kbMap[55+i] = byte(row5[i])
-	}
-	kbMap[62] = CH_JOT
-	kbMap[63] = '.'
-	kbMap[64] = ' '
-	kbMap[65] = '\n'
 }
 
 func cstrLenAddr(addr int, maxLen int) int {
@@ -776,38 +722,14 @@ func evalScalarDyad(op int, x int, y int) int {
 		}
 		return acc
 	}
-	if op == OP_EQ {
-		if x == y {
-			return 1
-		}
-		return 0
-	}
-	if op == OP_NE {
-		if x != y {
-			return 1
-		}
-		return 0
-	}
-	if op == OP_LT {
+	if op >= OP_EQ && op <= OP_GE {
+		acc := 2
 		if x < y {
-			return 1
+			acc = 1
+		} else if x > y {
+			acc = 4
 		}
-		return 0
-	}
-	if op == OP_LE {
-		if x <= y {
-			return 1
-		}
-		return 0
-	}
-	if op == OP_GT {
-		if x > y {
-			return 1
-		}
-		return 0
-	}
-	if op == OP_GE {
-		if x >= y {
+		if ((0x643152 >> uint((op-OP_EQ)*4)) & acc) != 0 {
 			return 1
 		}
 		return 0
@@ -816,7 +738,10 @@ func evalScalarDyad(op int, x int, y int) int {
 	return 0
 }
 
-func applyMonadicPrim(op int, yId int) int {
+func applyMonadicPrim(op int, yId int, axisArg int) int {
+	if op == OP_TRN || op == OP_REVH || op == OP_REVV {
+		return applyDyadicPrim(op, -1, yId, axisArg)
+	}
 	gcPin0 = yId
 	r := int(valRank[yId])
 	ln := valLen[yId]
@@ -835,20 +760,14 @@ func applyMonadicPrim(op int, yId int) int {
 	}
 	if op == OP_IOTA {
 		if r > 1 {
-			gcPin0 = -1
-			setAplError("RANK ERROR")
-			return -1
+			return failPins("RANK ERROR")
 		}
 		if ln != 1 {
-			gcPin0 = -1
-			setAplError("LENGTH ERROR")
-			return -1
+			return failPins("LENGTH ERROR")
 		}
 		i = valPool[valOff[yId]]
 		if i < 0 {
-			gcPin0 = -1
-			setAplError("DOMAIN ERROR")
-			return -1
+			return failPins("DOMAIN ERROR")
 		}
 		res = allocVec(i)
 		gcPin0 = -1
@@ -886,17 +805,33 @@ func applyMonadicPrim(op int, yId int) int {
 		}
 		return res
 	}
+	return failPins("SYNTAX ERROR")
+}
+
+func failPins(msg string) int {
 	gcPin0 = -1
-	setAplError("SYNTAX ERROR")
+	gcPin1 = -1
+	setAplError(msg)
 	return -1
+}
+
+func allocArrayUnpin(r int) int {
+	r = allocArrayGSh(r)
+	gcPin0 = -1
+	gcPin1 = -1
+	return r
 }
 
 func applyDyadicPrim(op int, xId int, yId int, axisArg int) int {
 	gcPin0 = xId
 	gcPin1 = yId
-	rx := int(valRank[xId])
+	rx := 0
+	lx := 0
+	if xId >= 0 {
+		rx = int(valRank[xId])
+		lx = valLen[xId]
+	}
 	ry := int(valRank[yId])
-	lx := valLen[xId]
 	ly := valLen[yId]
 	var i int
 	var k int
@@ -911,10 +846,7 @@ func applyDyadicPrim(op int, xId int, yId int, axisArg int) int {
 	if op >= 100 && op < 200 {
 		op = op - 100
 		if rx+ry > MAX_RANK {
-			gcPin0 = -1
-			gcPin1 = -1
-			setAplError("RANK ERROR")
-			return -1
+			return failPins("RANK ERROR")
 		}
 		for i = 0; i < rx; i = i + 1 {
 			gSh[i] = valShape[xId*MAX_RANK+i]
@@ -922,9 +854,7 @@ func applyDyadicPrim(op int, xId int, yId int, axisArg int) int {
 		for i = 0; i < ry; i = i + 1 {
 			gSh[rx+i] = valShape[yId*MAX_RANK+i]
 		}
-		res = allocArrayGSh(rx + ry)
-		gcPin0 = -1
-		gcPin1 = -1
+		res = allocArrayUnpin(rx + ry)
 		if res >= 0 {
 			dOff = valOff[res]
 			for i = 0; i < lx; i = i + 1 {
@@ -951,17 +881,11 @@ func applyDyadicPrim(op int, xId int, yId int, axisArg int) int {
 			return applyReduceOrScan(op, res, 0, 0)
 		}
 		if rx+ry-2 > MAX_RANK {
-			gcPin0 = -1
-			gcPin1 = -1
-			setAplError("RANK ERROR")
-			return -1
+			return failPins("RANK ERROR")
 		}
 		m = valShape[xId*MAX_RANK+(rx-1)]
 		if m != valShape[yId*MAX_RANK+0] {
-			gcPin0 = -1
-			gcPin1 = -1
-			setAplError("LENGTH ERROR")
-			return -1
+			return failPins("LENGTH ERROR")
 		}
 		dOff = 0
 		outer = 1
@@ -976,9 +900,7 @@ func applyDyadicPrim(op int, xId int, yId int, axisArg int) int {
 			inner = inner * gSh[dOff]
 			dOff = dOff + 1
 		}
-		res = allocArrayGSh(dOff)
-		gcPin0 = -1
-		gcPin1 = -1
+		res = allocArrayUnpin(dOff)
 		if res < 0 {
 			return -1
 		}
@@ -1007,59 +929,100 @@ func applyDyadicPrim(op int, xId int, yId int, axisArg int) int {
 		return res
 	}
 
-	if op == OP_SLASH || op == OP_BSLASH {
-		if rx > 1 {
-			gcPin0 = -1
-			gcPin1 = -1
-			setAplError("RANK ERROR")
-			return -1
-		}
-		if ry == 0 {
-			m = valPool[valOff[yId]]
-			k = 0
+	if op == OP_TRN {
+		if xId < 0 {
+			if ry <= 1 {
+				gcPin1 = -1
+				return cloneVal(yId)
+			}
+			outer = ry
+			for i = 0; i < ry; i = i + 1 {
+				gSh[12+i] = ry - 1 - i
+				gSh[i] = valShape[yId*MAX_RANK+(ry-1-i)]
+			}
+		} else {
+			if rx > 1 {
+				return failPins("RANK ERROR")
+			}
+			if lx != ry {
+				return failPins("LENGTH ERROR")
+			}
+			if ry == 0 {
+				gcPin0 = -1
+				gcPin1 = -1
+				return cloneVal(yId)
+			}
+			outer = -1
 			for i = 0; i < lx; i = i + 1 {
-				outer = valPool[valOff[xId]+i]
-				if outer < 0 {
-					gcPin0 = -1
-					gcPin1 = -1
-					setAplError("DOMAIN ERROR")
-					return -1
+				k = valPool[valOff[xId]+i]
+				if k < 0 || k >= ry {
+					return failPins("DOMAIN ERROR")
 				}
-				if op == OP_SLASH || outer > 0 {
-					k = k + outer
-				} else {
-					k = k + 1
+				gSh[12+i] = k
+				if k > outer {
+					outer = k
 				}
 			}
-			res = allocVec(k)
-			gcPin0 = -1
-			gcPin1 = -1
-			if res >= 0 {
-				dOff = valOff[res]
+			outer = outer + 1
+			for k = 0; k < outer; k = k + 1 {
+				m = -1
 				for i = 0; i < lx; i = i + 1 {
-					outer = valPool[valOff[xId]+i]
-					if op == OP_BSLASH && outer == 0 {
-						valPool[dOff] = 0
-						dOff = dOff + 1
-					} else {
-						for o = 0; o < outer; o = o + 1 {
-							valPool[dOff] = m
-							dOff = dOff + 1
+					if gSh[12+i] == k {
+						o = valShape[yId*MAX_RANK+i]
+						if m < 0 || o < m {
+							m = o
 						}
 					}
 				}
+				if m < 0 {
+					return failPins("DOMAIN ERROR")
+				}
+				gSh[k] = m
 			}
-			return res
 		}
-		if axisArg < 0 {
-			axisArg = ry - 1
-		} else if axisArg >= ry {
+		k = 1
+		for i = ry - 1; i >= 0; i = i - 1 {
+			gSh[8+i] = k
+			k = k * valShape[yId*MAX_RANK+i]
+		}
+		res = allocArrayUnpin(outer)
+		if res >= 0 && valLen[res] > 0 {
+			dOff = valOff[res]
+			inner = valOff[yId]
+			for o = 0; o < valLen[res]; o = o + 1 {
+				k = o
+				for i = outer - 1; i >= 0; i = i - 1 {
+					gSh[4+i] = k % valShape[res*MAX_RANK+i]
+					k = k / valShape[res*MAX_RANK+i]
+				}
+				m = 0
+				for i = 0; i < ry; i = i + 1 {
+					m = m + gSh[4+gSh[12+i]]*gSh[8+i]
+				}
+				valPool[dOff+o] = valPool[inner+m]
+			}
+		}
+		return res
+	}
+
+	if op == OP_REVH || op == OP_REVV {
+		if ry == 0 {
+			if xId >= 0 && rx != 0 {
+				return failPins("RANK ERROR")
+			}
 			gcPin0 = -1
 			gcPin1 = -1
-			setAplError("INDEX ERROR")
-			return -1
+			return cloneVal(yId)
 		}
-		ly = valShape[yId*MAX_RANK+axisArg]
+		if axisArg < 0 {
+			if op == OP_REVV {
+				axisArg = 0
+			} else {
+				axisArg = ry - 1
+			}
+		} else if axisArg >= ry {
+			return failPins("INDEX ERROR")
+		}
 		outer = 1
 		inner = 1
 		for i = 0; i < ry; i = i + 1 {
@@ -1070,94 +1033,135 @@ func applyDyadicPrim(op int, xId int, yId int, axisArg int) int {
 				inner = inner * gSh[i]
 			}
 		}
-		if op == OP_SLASH {
-			if rx != 0 && lx != ly {
-				gcPin0 = -1
-				gcPin1 = -1
-				setAplError("LENGTH ERROR")
-				return -1
+		if xId >= 0 && !(rx == 0 || (rx == 1 && lx == 1 && ry == 1)) {
+			if rx != ry-1 || lx != outer*inner {
+				return failPins("RANK ERROR")
 			}
-			k = 0
-			if rx == 0 {
-				m = valPool[valOff[xId]]
-				if m < 0 {
-					gcPin0 = -1
-					gcPin1 = -1
-					setAplError("DOMAIN ERROR")
-					return -1
-				}
-				k = ly * m
-			} else {
-				for i = 0; i < lx; i = i + 1 {
-					m = valPool[valOff[xId]+i]
-					if m < 0 {
-						gcPin0 = -1
-						gcPin1 = -1
-						setAplError("DOMAIN ERROR")
-						return -1
-					}
-					k = k + m
-				}
-			}
-			gSh[axisArg] = k
-			res = allocArrayGSh(ry)
-			gcPin0 = -1
-			gcPin1 = -1
-			if res >= 0 {
-				dOff = valOff[res]
-				for o = 0; o < outer; o = o + 1 {
-					for k = 0; k < ly; k = k + 1 {
-						lx = valPool[valOff[xId]]
-						if rx != 0 {
-							lx = valPool[valOff[xId]+k]
+		}
+		res = allocArrayUnpin(ry)
+		if res >= 0 && valLen[res] > 0 {
+			dOff = valOff[res]
+			rx = valOff[yId]
+			ly = valShape[yId*MAX_RANK+axisArg]
+			for o = 0; o < outer; o = o + 1 {
+				for m = 0; m < inner; m = m + 1 {
+					if xId < 0 {
+						for i = 0; i < ly; i = i + 1 {
+							valPool[dOff+(o*ly+i)*inner+m] = valPool[rx+(o*ly+(ly-1-i))*inner+m]
 						}
-						for i = 0; i < lx; i = i + 1 {
-							for m = 0; m < inner; m = m + 1 {
-								valPool[dOff] = valPool[valOff[yId]+(o*ly+k)*inner+m]
-								dOff = dOff + 1
-							}
+					} else {
+						k = valPool[valOff[xId]]
+						if lx > 1 {
+							k = valPool[valOff[xId]+o*inner+m]
+						}
+						k = k % ly
+						if k < 0 {
+							k = k + ly
+						}
+						for i = 0; i < ly; i = i + 1 {
+							valPool[dOff+(o*ly+i)*inner+m] = valPool[rx+(o*ly+((i+k)%ly))*inner+m]
 						}
 					}
 				}
 			}
-			return res
+		}
+		return res
+	}
+
+	if op == OP_SLASH || op == OP_BSLASH {
+		if rx > 1 {
+			return failPins("RANK ERROR")
 		}
 		k = 0
 		for i = 0; i < lx; i = i + 1 {
 			m = valPool[valOff[xId]+i]
-			if m != 0 && m != 1 {
-				gcPin0 = -1
-				gcPin1 = -1
-				setAplError("DOMAIN ERROR")
-				return -1
+			if m < 0 || (op == OP_BSLASH && m > 1) {
+				return failPins("DOMAIN ERROR")
 			}
 			k = k + m
 		}
-		if k != ly {
-			gcPin0 = -1
-			gcPin1 = -1
-			setAplError("LENGTH ERROR")
-			return -1
+		outer = 1
+		inner = 1
+		if ry == 0 {
+			if axisArg > 0 {
+				return failPins("INDEX ERROR")
+			}
+			axisArg = 0
+			ly = 1
+		} else {
+			if axisArg < 0 {
+				axisArg = ry - 1
+			} else if axisArg >= ry {
+				return failPins("INDEX ERROR")
+			}
+			ly = valShape[yId*MAX_RANK+axisArg]
+			for i = 0; i < ry; i = i + 1 {
+				gSh[i] = valShape[yId*MAX_RANK+i]
+				if i < axisArg {
+					outer = outer * gSh[i]
+				} else if i > axisArg {
+					inner = inner * gSh[i]
+				}
+			}
 		}
-		gSh[axisArg] = lx
-		res = allocArrayGSh(ry)
-		gcPin0 = -1
-		gcPin1 = -1
+		if op == OP_SLASH {
+			if rx == 0 && ry > 0 {
+				k = ly * k
+			} else if ry > 0 && lx != ly {
+				return failPins("LENGTH ERROR")
+			}
+			gSh[axisArg] = k
+		} else {
+			if ry > 0 && k != ly {
+				return failPins("LENGTH ERROR")
+			}
+			gSh[axisArg] = lx
+		}
+		i = ry
+		if i == 0 {
+			i = 1
+		}
+		res = allocArrayUnpin(i)
 		if res >= 0 {
 			dOff = valOff[res]
 			for o = 0; o < outer; o = o + 1 {
-				rx = 0
-				for k = 0; k < lx; k = k + 1 {
-					if valPool[valOff[xId]+k] != 0 {
+				if op == OP_SLASH {
+					axisArg = lx
+					if rx == 0 && ry > 0 {
+						axisArg = ly
+					}
+					for k = 0; k < axisArg; k = k + 1 {
+						i = valPool[valOff[xId]]
+						if rx != 0 {
+							i = valPool[valOff[xId]+k]
+						}
+						for i > 0 {
+							for m = 0; m < inner; m = m + 1 {
+								if ry == 0 {
+									valPool[dOff] = valPool[valOff[yId]]
+								} else {
+									valPool[dOff] = valPool[valOff[yId]+(o*ly+k)*inner+m]
+								}
+								dOff = dOff + 1
+							}
+							i = i - 1
+						}
+					}
+				} else {
+					k = 0
+					for i = 0; i < lx; i = i + 1 {
 						for m = 0; m < inner; m = m + 1 {
-							valPool[dOff] = valPool[valOff[yId]+(o*ly+rx)*inner+m]
+							if valPool[valOff[xId]+i] == 0 {
+								valPool[dOff] = 0
+							} else if ry == 0 {
+								valPool[dOff] = valPool[valOff[yId]]
+							} else {
+								valPool[dOff] = valPool[valOff[yId]+(o*ly+k)*inner+m]
+							}
 							dOff = dOff + 1
 						}
-						rx = rx + 1
-					} else {
-						for m = 0; m < inner; m = m + 1 {
-							valPool[dOff] = 0
-							dOff = dOff + 1
+						if valPool[valOff[xId]+i] != 0 {
+							k = k + 1
 						}
 					}
 				}
@@ -1168,10 +1172,7 @@ func applyDyadicPrim(op int, xId int, yId int, axisArg int) int {
 
 	if op == OP_RHO {
 		if rx > 1 || lx > MAX_RANK {
-			gcPin0 = -1
-			gcPin1 = -1
-			setAplError("RANK ERROR")
-			return -1
+			return failPins("RANK ERROR")
 		}
 		if lx == 0 {
 			i = 0
@@ -1185,9 +1186,7 @@ func applyDyadicPrim(op int, xId int, yId int, axisArg int) int {
 		for i = 0; i < lx; i = i + 1 {
 			gSh[i] = valPool[valOff[xId]+i]
 		}
-		res = allocArrayGSh(lx)
-		gcPin0 = -1
-		gcPin1 = -1
+		res = allocArrayUnpin(lx)
 		if res >= 0 && valLen[res] > 0 && ly > 0 {
 			dOff = valOff[res]
 			for i = 0; i < valLen[res]; i = i + 1 {
@@ -1199,17 +1198,12 @@ func applyDyadicPrim(op int, xId int, yId int, axisArg int) int {
 
 	if op == OP_IOTA {
 		if rx > 1 {
-			gcPin0 = -1
-			gcPin1 = -1
-			setAplError("RANK ERROR")
-			return -1
+			return failPins("RANK ERROR")
 		}
 		for i = 0; i < ry; i = i + 1 {
 			gSh[i] = valShape[yId*MAX_RANK+i]
 		}
-		res = allocArrayGSh(ry)
-		gcPin0 = -1
-		gcPin1 = -1
+		res = allocArrayUnpin(ry)
 		if res >= 0 {
 			dOff = valOff[res]
 			for i = 0; i < ly; i = i + 1 {
@@ -1244,18 +1238,12 @@ func applyDyadicPrim(op int, xId int, yId int, axisArg int) int {
 			return res
 		}
 		if rx != ry {
-			gcPin0 = -1
-			gcPin1 = -1
-			setAplError("RANK ERROR")
-			return -1
+			return failPins("RANK ERROR")
 		}
 		if axisArg < 0 {
 			axisArg = rx - 1
 		} else if axisArg >= rx {
-			gcPin0 = -1
-			gcPin1 = -1
-			setAplError("INDEX ERROR")
-			return -1
+			return failPins("INDEX ERROR")
 		}
 		outer = 1
 		inner = 1
@@ -1264,10 +1252,7 @@ func applyDyadicPrim(op int, xId int, yId int, axisArg int) int {
 				gSh[i] = valShape[xId*MAX_RANK+i] + valShape[yId*MAX_RANK+i]
 			} else {
 				if valShape[xId*MAX_RANK+i] != valShape[yId*MAX_RANK+i] {
-					gcPin0 = -1
-					gcPin1 = -1
-					setAplError("LENGTH ERROR")
-					return -1
+					return failPins("LENGTH ERROR")
 				}
 				gSh[i] = valShape[xId*MAX_RANK+i]
 				if i < axisArg {
@@ -1277,9 +1262,7 @@ func applyDyadicPrim(op int, xId int, yId int, axisArg int) int {
 				}
 			}
 		}
-		res = allocArrayGSh(rx)
-		gcPin0 = -1
-		gcPin1 = -1
+		res = allocArrayUnpin(rx)
 		if res >= 0 {
 			lx = valShape[xId*MAX_RANK+axisArg] * inner
 			ly = valShape[yId*MAX_RANK+axisArg] * inner
@@ -1325,17 +1308,11 @@ func applyDyadicPrim(op int, xId int, yId int, axisArg int) int {
 		}
 		if outer != 0 && inner != 0 {
 			if rx != ry {
-				gcPin0 = -1
-				gcPin1 = -1
-				setAplError("RANK ERROR")
-				return -1
+				return failPins("RANK ERROR")
 			}
 			for i = 0; i < rx; i = i + 1 {
 				if valShape[xId*MAX_RANK+i] != valShape[yId*MAX_RANK+i] {
-					gcPin0 = -1
-					gcPin1 = -1
-					setAplError("LENGTH ERROR")
-					return -1
+					return failPins("LENGTH ERROR")
 				}
 			}
 		}
@@ -1347,9 +1324,7 @@ func applyDyadicPrim(op int, xId int, yId int, axisArg int) int {
 		for i = 0; i < k; i = i + 1 {
 			gSh[i] = valShape[m*MAX_RANK+i]
 		}
-		res = allocArrayGSh(k)
-		gcPin0 = -1
-		gcPin1 = -1
+		res = allocArrayUnpin(k)
 		if res >= 0 {
 			dOff = valOff[res]
 			lx = valLen[res]
@@ -1363,10 +1338,7 @@ func applyDyadicPrim(op int, xId int, yId int, axisArg int) int {
 		return res
 	}
 
-	gcPin0 = -1
-	gcPin1 = -1
-	setAplError("SYNTAX ERROR")
-	return -1
+	return failPins("SYNTAX ERROR")
 }
 
 func applyReduceOrScan(op int, yId int, axisArg int, isScan int) int {
@@ -1733,7 +1705,7 @@ func internSym(nameAddr int) int {
 func findUserFn(nameAddr int) int {
 	var i int
 	for i = 0; i < MAX_USER_FNS; i = i + 1 {
-		if fnUsed[i] != 0 && cstrEqAddr(int(&fnName[i*NAME_STRIDE]), nameAddr) != 0 {
+		if fnUsed[i] != 0 && cstrEqAddr(int(&fnNames[i*96]), nameAddr) != 0 {
 			return i
 		}
 	}
@@ -1789,31 +1761,21 @@ func listUserFn(fIdx int) {
 	pos = appendByteAddr(dst, pos, CH_DEL, 128)
 	pos = appendByteAddr(dst, pos, ' ', 128)
 	if fnHasRes[fIdx] != 0 {
-		n = cstrLenAddr(int(&fnRes[fIdx*NAME_STRIDE]), NAME_STRIDE)
-		memcpy(dst+pos, int(&fnRes[fIdx*NAME_STRIDE]), n)
-		pos = pos + n
+		pos = pos + copyCStrAddr(dst+pos, int(&fnNames[fIdx*96+12]), 32)
 		pos = appendByteAddr(dst, pos, CH_LARR, 128)
 	}
 	if int(fnArity[fIdx]) == 2 {
-		n = cstrLenAddr(int(&fnLhs[fIdx*NAME_STRIDE]), NAME_STRIDE)
-		memcpy(dst+pos, int(&fnLhs[fIdx*NAME_STRIDE]), n)
-		pos = pos + n
+		pos = pos + copyCStrAddr(dst+pos, int(&fnNames[fIdx*96+24]), 32)
 		pos = appendByteAddr(dst, pos, ' ', 128)
 	}
-	n = cstrLenAddr(int(&fnName[fIdx*NAME_STRIDE]), NAME_STRIDE)
-	memcpy(dst+pos, int(&fnName[fIdx*NAME_STRIDE]), n)
-	pos = pos + n
+	pos = pos + copyCStrAddr(dst+pos, int(&fnNames[fIdx*96]), 32)
 	if int(fnArity[fIdx]) >= 1 {
 		pos = appendByteAddr(dst, pos, ' ', 128)
-		n = cstrLenAddr(int(&fnRhs[fIdx*NAME_STRIDE]), NAME_STRIDE)
-		memcpy(dst+pos, int(&fnRhs[fIdx*NAME_STRIDE]), n)
-		pos = pos + n
+		pos = pos + copyCStrAddr(dst+pos, int(&fnNames[fIdx*96+36]), 32)
 	}
 	for i = 0; i < int(fnLocCnt[fIdx]); i = i + 1 {
 		pos = appendByteAddr(dst, pos, ';', 128)
-		n = cstrLenAddr(int(&fnLocNames[(fIdx*MAX_FN_LOCALS+i)*NAME_STRIDE]), NAME_STRIDE)
-		memcpy(dst+pos, int(&fnLocNames[(fIdx*MAX_FN_LOCALS+i)*NAME_STRIDE]), n)
-		pos = pos + n
+		pos = pos + copyCStrAddr(dst+pos, int(&fnNames[fIdx*96+48+i*12]), 32)
 	}
 	poke1(dst+pos, 0)
 	pushHistAddr(dst, COL_SYS)
@@ -2041,18 +2003,18 @@ func openDelDefinition(addr int) {
 	fnHasRes[fIdx] = byte(hasRes)
 	fnLocCnt[fIdx] = byte(locCnt)
 	fnLineCnt[fIdx] = 0
-	copyCStrAddr(int(&fnName[fIdx*NAME_STRIDE]), p, NAME_STRIDE)
-	copyCStrAddr(int(&fnRes[fIdx*NAME_STRIDE]), int(&words[0]), NAME_STRIDE)
-	poke1(int(&fnLhs[fIdx*NAME_STRIDE]), 0)
-	poke1(int(&fnRhs[fIdx*NAME_STRIDE]), 0)
+	copyCStrAddr(int(&fnNames[fIdx*96]), p, NAME_STRIDE)
+	copyCStrAddr(int(&fnNames[fIdx*96+12]), int(&words[0]), NAME_STRIDE)
+	poke1(int(&fnNames[fIdx*96+24]), 0)
+	poke1(int(&fnNames[fIdx*96+36]), 0)
 	if wCnt == 2 {
-		copyCStrAddr(int(&fnRhs[fIdx*NAME_STRIDE]), int(&words[24]), NAME_STRIDE)
+		copyCStrAddr(int(&fnNames[fIdx*96+36]), int(&words[24]), NAME_STRIDE)
 	} else if wCnt == 3 {
-		copyCStrAddr(int(&fnLhs[fIdx*NAME_STRIDE]), int(&words[12]), NAME_STRIDE)
-		copyCStrAddr(int(&fnRhs[fIdx*NAME_STRIDE]), int(&words[36]), NAME_STRIDE)
+		copyCStrAddr(int(&fnNames[fIdx*96+24]), int(&words[12]), NAME_STRIDE)
+		copyCStrAddr(int(&fnNames[fIdx*96+36]), int(&words[36]), NAME_STRIDE)
 	}
 	for i = 0; i < locCnt; i = i + 1 {
-		copyCStrAddr(int(&fnLocNames[(fIdx*MAX_FN_LOCALS+i)*NAME_STRIDE]), int(&locTmp[i*NAME_STRIDE]), NAME_STRIDE)
+		copyCStrAddr(int(&fnNames[fIdx*96+48+i*12]), int(&locTmp[i*NAME_STRIDE]), NAME_STRIDE)
 	}
 	if hasCloseDel != 0 {
 		defFnIdx = -1
@@ -2150,50 +2112,18 @@ func handleDelEditorLine(addr int) {
 // ============================================================================
 
 func byteToPrimOp(ch int) int {
-	if ch == '+' {
-		return OP_ADD
+	if ch >= 'a' && ch <= 'z' {
+		return OP_NONE
 	}
-	if ch == '-' {
-		return OP_SUB
+	if ch >= 0x80 && ch <= 0x91 {
+		ch = 'a' + (ch - 0x80)
 	}
-	if ch == CH_TIMES {
-		return OP_MUL
-	}
-	if ch == CH_DIV {
-		return OP_DIV
-	}
-	if ch == CH_STILE {
-		return OP_RES
-	}
-	if ch == '*' {
-		return OP_POW
-	}
-	if ch == '=' {
-		return OP_EQ
-	}
-	if ch == CH_NE {
-		return OP_NE
-	}
-	if ch == '<' {
-		return OP_LT
-	}
-	if ch == CH_LE {
-		return OP_LE
-	}
-	if ch == '>' {
-		return OP_GT
-	}
-	if ch == CH_GE {
-		return OP_GE
-	}
-	if ch == CH_RHO {
-		return OP_RHO
-	}
-	if ch == CH_IOTA {
-		return OP_IOTA
-	}
-	if ch == ',' {
-		return OP_COMMA
+	tbl := "_+-bcd*=j<k>lef,__pqr"
+	var i int
+	for i = 1; i <= 20; i = i + 1 {
+		if int(tbl[i]) == ch && ch != '_' {
+			return i
+		}
 	}
 	return OP_NONE
 }
@@ -2528,7 +2458,7 @@ func parseExprTokens(lo int, hi int) int {
 				k = 1
 			} else if tk == TK_PRIM {
 				depth = int(tokOp[segStart])
-				if depth == OP_SLASH || depth == OP_BSLASH || depth == OP_COMMA {
+				if depth == OP_SLASH || depth == OP_BSLASH || depth == OP_COMMA || depth == OP_REVH || depth == OP_REVV {
 					k = 1
 				}
 			}
@@ -2729,17 +2659,17 @@ func enterUserFnCall(fIdx int, arity int) {
 	shBase := shadowSP
 	resSym := -1
 	if fnHasRes[fIdx] != 0 {
-		resSym = shadowBindLocal(int(&fnRes[fIdx*NAME_STRIDE]), -1)
+		resSym = shadowBindLocal(int(&fnNames[fIdx*96+12]), -1)
 	}
 	if arity == 2 && aplErr == 0 {
-		shadowBindLocal(int(&fnLhs[fIdx*NAME_STRIDE]), lhsVal)
+		shadowBindLocal(int(&fnNames[fIdx*96+24]), lhsVal)
 	}
 	if arity >= 1 && aplErr == 0 {
-		shadowBindLocal(int(&fnRhs[fIdx*NAME_STRIDE]), rhsVal)
+		shadowBindLocal(int(&fnNames[fIdx*96+36]), rhsVal)
 	}
 	var i int
 	for i = 0; i < int(fnLocCnt[fIdx]) && aplErr == 0; i = i + 1 {
-		shadowBindLocal(int(&fnLocNames[(fIdx*MAX_FN_LOCALS+i)*NAME_STRIDE]), -1)
+		shadowBindLocal(int(&fnNames[fIdx*96+48+i*12]), -1)
 	}
 	if aplErr != 0 {
 		return
@@ -2808,7 +2738,14 @@ func runWorkLoop() {
 					evalSP = evalSP + 1
 				}
 			} else if xv == ND_MONAD {
-				pushWorkItem(W_DO_MONAD, yv, 0, 0)
+				i = 0
+				if ax >= 0 {
+					i = 1
+				}
+				pushWorkItem(W_DO_MONAD, yv, i, 0)
+				if i != 0 {
+					pushWorkItem(W_EVAL_NODE, ax, 0, 0)
+				}
 				pushWorkItem(W_EVAL_NODE, int(nodeA[wa]), 0, 0)
 			} else if xv == ND_DYAD {
 				i = 0
@@ -2881,9 +2818,15 @@ func runWorkLoop() {
 				}
 			}
 		} else if wk == W_DO_MONAD {
-			yv = popEvalNonVoid()
+			ax = -1
+			if wb != 0 {
+				ax = popScalarAxis()
+			}
 			if aplErr == 0 {
-				xv = applyMonadicPrim(wa, yv)
+				yv = popEvalNonVoid()
+			}
+			if aplErr == 0 {
+				xv = applyMonadicPrim(wa, yv, ax)
 				if aplErr == 0 {
 					evalStack[evalSP] = xv
 					evalSP = evalSP + 1
@@ -3261,22 +3204,8 @@ func saveWorkspace(nameAddr int) {
 			wsPutByte(int(fnHasRes[i]))
 			wsPutByte(int(fnLocCnt[i]))
 			wsPutByte(int(fnLineCnt[i]))
-			for k = 0; k < NAME_STRIDE; k = k + 1 {
-				wsPutByte(int(fnName[i*NAME_STRIDE+k]))
-			}
-			for k = 0; k < NAME_STRIDE; k = k + 1 {
-				wsPutByte(int(fnRes[i*NAME_STRIDE+k]))
-			}
-			for k = 0; k < NAME_STRIDE; k = k + 1 {
-				wsPutByte(int(fnLhs[i*NAME_STRIDE+k]))
-			}
-			for k = 0; k < NAME_STRIDE; k = k + 1 {
-				wsPutByte(int(fnRhs[i*NAME_STRIDE+k]))
-			}
-			for m = 0; m < int(fnLocCnt[i]); m = m + 1 {
-				for k = 0; k < NAME_STRIDE; k = k + 1 {
-					wsPutByte(int(fnLocNames[(i*MAX_FN_LOCALS+m)*NAME_STRIDE+k]))
-				}
+			for k = 0; k < (4+int(fnLocCnt[i]))*NAME_STRIDE; k = k + 1 {
+				wsPutByte(int(fnNames[i*96+k]))
 			}
 			for m = 0; m < int(fnLineCnt[i]); m = m + 1 {
 				varCnt = int(fnLineIdx[i*MAX_FN_LINES+m])
@@ -3392,22 +3321,8 @@ func loadWorkspace(nameAddr int) {
 		fnUsed[i] = 1
 		fnLocCnt[i] = byte(m)
 		fnLineCnt[i] = 0
-		for k = 0; k < NAME_STRIDE; k = k + 1 {
-			fnName[i*NAME_STRIDE+k] = byte(wsGetByte())
-		}
-		for k = 0; k < NAME_STRIDE; k = k + 1 {
-			fnRes[i*NAME_STRIDE+k] = byte(wsGetByte())
-		}
-		for k = 0; k < NAME_STRIDE; k = k + 1 {
-			fnLhs[i*NAME_STRIDE+k] = byte(wsGetByte())
-		}
-		for k = 0; k < NAME_STRIDE; k = k + 1 {
-			fnRhs[i*NAME_STRIDE+k] = byte(wsGetByte())
-		}
-		for elem = 0; elem < m; elem = elem + 1 {
-			for k = 0; k < NAME_STRIDE; k = k + 1 {
-				fnLocNames[(i*MAX_FN_LOCALS+elem)*NAME_STRIDE+k] = byte(wsGetByte())
-			}
+		for k = 0; k < (4+m)*NAME_STRIDE; k = k + 1 {
+			fnNames[i*96+k] = byte(wsGetByte())
 		}
 		for elem = 0; elem < ln; elem = elem + 1 {
 			m = wsGetByte()
@@ -3582,22 +3497,33 @@ func handleSystemCommand(addr int) {
 		loadWorkspace(int(&argWord[0]))
 		return
 	}
-	if cmdId == 3 {
+	if cmdId == 3 || cmdId == 4 {
 		pos = 0
 		nLen = 0
-		for i = 0; i < MAX_SYMS; i = i + 1 {
-			if symUsed[i] != 0 && symVal[i] >= 0 {
-				k = int(&symName[i*NAME_STRIDE])
-				wsPathLen = cstrLenAddr(k, NAME_STRIDE)
-				if pos > 0 && pos+wsPathLen+2 > COLS {
+		wsPathLen = MAX_SYMS
+		if cmdId == 4 {
+			wsPathLen = MAX_USER_FNS
+		}
+		for i = 0; i < wsPathLen; i = i + 1 {
+			k = 0
+			if cmdId == 3 {
+				if symUsed[i] != 0 && symVal[i] >= 0 {
+					k = int(&symName[i*NAME_STRIDE])
+				}
+			} else if fnUsed[i] != 0 {
+				k = int(&fnNames[i*96])
+			}
+			if k != 0 {
+				matches = cstrLenAddr(k, NAME_STRIDE)
+				if pos > 0 && pos+matches+2 > COLS {
 					pushHistRawSpan(int(&scratchLine[0]), pos, COL_SYS)
 					pos = 0
 				}
 				if pos > 0 {
 					pos = appendStrAddr(int(&scratchLine[0]), pos, "  ", 128)
 				}
-				memcpy(int(&scratchLine[0])+pos, k, wsPathLen)
-				pos = pos + wsPathLen
+				memcpy(int(&scratchLine[0])+pos, k, matches)
+				pos = pos + matches
 				poke1(int(&scratchLine[0])+pos, 0)
 				nLen = nLen + 1
 			}
@@ -3605,34 +3531,11 @@ func handleSystemCommand(addr int) {
 		if pos > 0 {
 			pushHistRawSpan(int(&scratchLine[0]), pos, COL_SYS)
 		} else if nLen == 0 {
-			pushHistStr("(NO VARS)", COL_SYS)
-		}
-		return
-	}
-	if cmdId == 4 {
-		pos = 0
-		nLen = 0
-		for i = 0; i < MAX_USER_FNS; i = i + 1 {
-			if fnUsed[i] != 0 {
-				k = int(&fnName[i*NAME_STRIDE])
-				wsPathLen = cstrLenAddr(k, NAME_STRIDE)
-				if pos > 0 && pos+wsPathLen+2 > COLS {
-					pushHistRawSpan(int(&scratchLine[0]), pos, COL_SYS)
-					pos = 0
-				}
-				if pos > 0 {
-					pos = appendStrAddr(int(&scratchLine[0]), pos, "  ", 128)
-				}
-				memcpy(int(&scratchLine[0])+pos, k, wsPathLen)
-				pos = pos + wsPathLen
-				poke1(int(&scratchLine[0])+pos, 0)
-				nLen = nLen + 1
+			if cmdId == 3 {
+				pushHistStr("(NO VARS)", COL_SYS)
+			} else {
+				pushHistStr("(NO FNS)", COL_SYS)
 			}
-		}
-		if pos > 0 {
-			pushHistRawSpan(int(&scratchLine[0]), pos, COL_SYS)
-		} else if nLen == 0 {
-			pushHistStr("(NO FNS)", COL_SYS)
 		}
 		return
 	}
@@ -3764,7 +3667,7 @@ func executeSubmittedLine(addr int) {
 // ============================================================================
 
 func drawAplChar(x int, y int, ch int, fg int, bg int, scale int) {
-	if ch >= 0x80 && ch <= 0x8E {
+	if ch >= 0x80 && ch <= 0x91 {
 		var r int
 		var c int
 		var bits int
@@ -3817,7 +3720,7 @@ func drawTopBar() {
 	}
 	if defFnIdx >= 0 {
 		drawAplChar(tx, 4, CH_DEL, COL_KEY_APL_B, topBg, 1)
-		drawAplBytes(tx+8, 4, int(&fnName[defFnIdx*NAME_STRIDE]), 12, WHITE, topBg)
+		drawAplBytes(tx+8, 4, int(&fnNames[defFnIdx*96]), 12, WHITE, topBg)
 	} else {
 		tft_set_text_color(COL_KEY_APL_B, topBg)
 		tft_draw_string("APL", tx, 4, 1)
@@ -3928,14 +3831,27 @@ func drawTranscript() {
 }
 
 func drawOneKey(r int, c int, flash int) {
-	kx := KB_LEFT_X + c*KEY_W
+	base := kbPage*44 + r*KB_COLS
+	code := int(kbMap[base+c])
+	c0 := c
+	c1 := c
+	if code == ' ' || code == '\n' || code == CH_MODE {
+		for c0 > 0 && int(kbMap[base+c0-1]) == code {
+			c0 = c0 - 1
+		}
+		for c1 < KB_COLS-1 && int(kbMap[base+c1+1]) == code {
+			c1 = c1 + 1
+		}
+	}
+	kx := KB_LEFT_X + c0*KEY_W
+	kw := (c1 - c0 + 1) * KEY_W
 	ky := KB_Y + r*KEY_H
-	code := int(kbMap[r*KB_COLS+c])
+
 	bg := COL_KEY_LET
 	fg := WHITE
 	border := 0x4228
 
-	if r <= 1 || code == CH_HBAR || code == '[' || code == ']' || code == CH_JOT || code == '.' {
+	if kbPage == 1 || code == CH_HBAR || code == CH_LARR || code == ')' {
 		bg = COL_KEY_APL
 		fg = COL_KEY_APL_B
 		border = 0x738E
@@ -3944,12 +3860,22 @@ func drawOneKey(r int, c int, flash int) {
 			fg = WHITE
 			border = GREEN
 		}
-	} else if r == 2 {
+	} else if r == 0 {
 		bg = COL_KEY_NUM
 		fg = CYAN
 		border = 0x3A92
 	}
-	if code == CH_BS {
+	if code == CH_MODE {
+		if kbPage == 0 {
+			bg = 0x3900
+			fg = COL_KEY_APL_B
+			border = COL_KEY_APL_B
+		} else {
+			bg = 0x0290
+			fg = CYAN
+			border = CYAN
+		}
+	} else if code == CH_BS {
 		bg = COL_KEY_BS
 		fg = WHITE
 		border = RED
@@ -3967,20 +3893,24 @@ func drawOneKey(r int, c int, flash int) {
 		fg = WHITE
 	}
 
-	tft_fill_rect(kx+1, ky+1, KEY_W-2, KEY_H-2, bg)
-	tft_draw_rect(kx+1, ky+1, KEY_W-2, KEY_H-2, border)
+	tft_fill_rect(kx+1, ky+1, kw-2, KEY_H-2, bg)
+	tft_draw_rect(kx+1, ky+1, kw-2, KEY_H-2, border)
 
-	if code == ' ' || code == '\n' {
+	if code == ' ' || code == '\n' || code == CH_MODE {
 		tft_set_text_datum(MC_DATUM)
 		tft_set_text_color(fg, bg)
 		if code == ' ' {
-			tft_draw_string("SPC", kx+KEY_W/2, ky+KEY_H/2, 1)
+			tft_draw_string("SPC", kx+kw/2, ky+KEY_H/2, 1)
+		} else if code == '\n' {
+			tft_draw_string("EXE", kx+kw/2, ky+KEY_H/2, 1)
+		} else if kbPage == 0 {
+			tft_draw_string("APL", kx+kw/2, ky+KEY_H/2, 1)
 		} else {
-			tft_draw_string("EXE", kx+KEY_W/2, ky+KEY_H/2, 1)
+			tft_draw_string("ABC", kx+kw/2, ky+KEY_H/2, 1)
 		}
 		tft_set_text_datum(TL_DATUM)
 	} else {
-		drawAplChar(kx+9, ky+2, code, fg, bg, 2)
+		drawAplChar(kx+(kw-12)/2, ky+(KEY_H-16)/2, code, fg, bg, 2)
 	}
 }
 
@@ -3994,7 +3924,9 @@ func drawKeyboard() {
 	var c int
 	for r = 0; r < KB_ROWS; r = r + 1 {
 		for c = 0; c < KB_COLS; c = c + 1 {
-			drawOneKey(r, c, 0)
+			if c == 0 || kbMap[kbPage*44+r*KB_COLS+c] != kbMap[kbPage*44+r*KB_COLS+c-1] {
+				drawOneKey(r, c, 0)
+			}
 		}
 	}
 }
@@ -4094,7 +4026,12 @@ func handleTouch(tx int, ty int) {
 		if r < 0 || r >= KB_ROWS || c < 0 || c >= KB_COLS {
 			return
 		}
-		i = int(kbMap[r*KB_COLS+c])
+		i = int(kbMap[kbPage*44+r*KB_COLS+c])
+		if i == CH_MODE {
+			kbPage = 1 - kbPage
+			drawKeyboard()
+			return
+		}
 		drawOneKey(r, c, 1)
 		os_delay_ms(35)
 		drawOneKey(r, c, 0)
