@@ -2380,20 +2380,25 @@ static void drawAutoUpgradeFailureScreen(const char* appPath,
     tft.drawString("lakatos.krn is pushed to /net/apps/.", 18, 160, 1);
   }
 
-  tft.fillRoundRect(20, 194, 134, 34, 5, 0x2124);
-  tft.drawRoundRect(20, 194, 134, 34, 5, TFT_CYAN);
   tft.setTextDatum(MC_DATUM);
+  tft.fillRoundRect(10, 194, 108, 34, 5, 0x2124);
+  tft.drawRoundRect(10, 194, 108, 34, 5, TFT_CYAN);
   tft.setTextColor(TFT_WHITE, 0x2124);
-  tft.drawString("OPEN UPDATES", 87, 211, 2);
+  tft.drawString("UPDATES", 64, 211, 2);
 
-  tft.fillRoundRect(166, 194, 134, 34, 5, 0x3186);
-  tft.drawRoundRect(166, 194, 134, 34, 5, TFT_WHITE);
+  tft.fillRoundRect(124, 194, 114, 34, 5, 0x2980);
+  tft.drawRoundRect(124, 194, 114, 34, 5, TFT_YELLOW);
+  tft.setTextColor(TFT_YELLOW, 0x2980);
+  tft.drawString("RUN ANYWAY", 181, 211, 2);
+
+  tft.fillRoundRect(244, 194, 66, 34, 5, 0x3186);
+  tft.drawRoundRect(244, 194, 66, 34, 5, TFT_WHITE);
   tft.setTextColor(TFT_WHITE, 0x3186);
-  tft.drawString("OK", 233, 211, 2);
+  tft.drawString("OK", 277, 211, 2);
   tft.setTextDatum(TL_DATUM);
 }
 
-void lakatosAutoUpgradeKernelForApp(const char* appPath, int64_t reqVer) {
+bool lakatosAutoUpgradeKernelForApp(const char* appPath, int64_t reqVer) {
   int64_t curVer = lakatosGetKernelVersionSec();
   Serial.printf("[Lakatos] App '%s' requires kernel %lld (running %lld) -> attempting automatic OTA upgrade...\r\n",
                 appPath ? appPath : "", (long long)reqVer, (long long)curVer);
@@ -2415,7 +2420,7 @@ void lakatosAutoUpgradeKernelForApp(const char* appPath, int64_t reqVer) {
     failReason = "/net/apps/lakatos.krn is older than required by app";
   } else {
     if (performKernelOtaUpgrade(&failReason)) {
-      return;
+      return false;
     }
     if (failReason.length() == 0) {
       failReason = "OTA upgrade failed";
@@ -2436,7 +2441,7 @@ void lakatosAutoUpgradeKernelForApp(const char* appPath, int64_t reqVer) {
     lakatosUpdateRgbLed();
     if (lakatosShouldExitApp()) {
       lakatosSetInConfigScreen(false);
-      return;
+      return false;
     }
     LakatosTouchSample t = lakatosReadTouch();
     uint32_t now = millis();
@@ -2447,20 +2452,31 @@ void lakatosAutoUpgradeKernelForApp(const char* appPath, int64_t reqVer) {
         int hitSz = (cs < 24) ? 24 : cs;
         if (t.x < hitSz && t.y <= hitSz) {
           lakatosWaitTouchRelease();
+          lakatosClearTouchLatch();
           lakatosSetInConfigScreen(false);
-          return;
+          return false;
         }
         if (t.y >= 190 && t.y <= 232) {
-          if (t.x >= 18 && t.x <= 156) {
+          if (t.x >= 8 && t.x <= 120) {
             lakatosWaitTouchRelease();
+            lakatosClearTouchLatch();
             lakatosSetInConfigScreen(false);
             runLakatosUpdatesScreen();
-            return;
+            return false;
           }
-          if (t.x >= 164 && t.x <= 302) {
+          if (t.x >= 122 && t.x <= 240) {
+            Serial.printf("[Lakatos] User selected RUN ANYWAY for '%s' (one-shot)\r\n",
+                          appPath ? appPath : "");
             lakatosWaitTouchRelease();
+            lakatosClearTouchLatch();
             lakatosSetInConfigScreen(false);
-            return;
+            return true;
+          }
+          if (t.x >= 242 && t.x <= 312) {
+            lakatosWaitTouchRelease();
+            lakatosClearTouchLatch();
+            lakatosSetInConfigScreen(false);
+            return false;
           }
         }
       }

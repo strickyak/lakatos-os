@@ -1,0 +1,4158 @@
+package main
+
+import "wedge"
+
+// ============================================================================
+// IBM APL\360 Subset in LGolf (`apps/apl/apl.lgolf`)
+// - 32-bit signed integer scalars & N-D arrays (rank 0..4), 0-index origin
+// - Custom 1-byte APL character codes (0x80..0x8E) + UPPERCASE ASCII
+// - Pixel-drawn APL glyphs (÷, ∣, ×, ⍴, ⍳, ¯, ←, →, ∇, ≠, ≤, ≥, ∘, ⍝)
+//   rendered on both the 320x240 transcript screen and the touch keyboard
+// - Right-to-left evaluation, f/ reduce, f\ scan, B/ compress, ∘.f outer prod,
+//   f.g inner prod, multi-axis [...] indexing & indexed assignment
+// - ∇ (DEL) function definition with global, parameter, result & ;LOCAL vars,
+//   plus → branching
+// - Workspace system commands: )DIR, )SAVE WS, )LOAD WS, )CLEAR, )VARS, )FNS,
+//   )ERASE, )WSID
+// ============================================================================
+
+const (
+	SCREEN_W = 320
+	SCREEN_H = 240
+	TOP_H    = 16
+
+	CELL_W = 6
+	CELL_H = 10
+	COLS   = 52
+
+	KB_Y      = 120
+	KB_ROWS   = 6
+	KB_COLS   = 11
+	KEY_W     = 29
+	KEY_H     = 20
+	KB_LEFT_X = 1
+
+	// 1-Byte Custom APL Character Codes (0x80..0x8E)
+	CH_HBAR  = 0x80 // ¯ high minus (negative numeric constant prefix)
+	CH_TIMES = 0x81 // × multiply / signum
+	CH_DIV   = 0x82 // ÷ APL division sign (dot-bar-dot)
+	CH_STILE = 0x83 // ∣ APL residue / magnitude stile
+	CH_RHO   = 0x84 // ⍴ shape / reshape
+	CH_IOTA  = 0x85 // ⍳ 0-origin index generator / index-of
+	CH_LARR  = 0x86 // ← assignment
+	CH_RARR  = 0x87 // → branch
+	CH_DEL   = 0x88 // ∇ function definition
+	CH_NE    = 0x89 // ≠ not equal
+	CH_LE    = 0x8A // ≤ less or equal
+	CH_GE    = 0x8B // ≥ greater or equal
+	CH_JOT   = 0x8C // ∘ jot / small circle (outer product ∘.f)
+	CH_BS    = 0x8D // ⌫ backspace key icon
+	CH_LAMP  = 0x8E // ⍝ comment lamp
+
+	// Internal Primitive Operator IDs
+	OP_NONE   = 0
+	OP_ADD    = 1  // +
+	OP_SUB    = 2  // -
+	OP_MUL    = 3  // ×
+	OP_DIV    = 4  // ÷
+	OP_RES    = 5  // ∣
+	OP_POW    = 6  // *
+	OP_EQ     = 7  // =
+	OP_NE     = 8  // ≠
+	OP_LT     = 9  // <
+	OP_LE     = 10 // ≤
+	OP_GT     = 11 // >
+	OP_GE     = 12 // ≥
+	OP_RHO    = 13 // ⍴
+	OP_IOTA   = 14 // ⍳
+	OP_COMMA  = 15 // ,
+	OP_SLASH  = 16 // / (dyadic compress)
+	OP_BSLASH = 17 // \ (dyadic expand)
+
+	// Array & Pool Capacities (sized for ESP32 DRAM1 LCode arena alongside Wi-Fi)
+	MAX_RANK     = 4
+	MAX_VALS     = 64
+	VAL_POOL_CAP = 1024
+
+	MAX_SYMS     = 32
+	NAME_STRIDE  = 12
+	MAX_NAME_LEN = 11
+
+	MAX_USER_FNS   = 16
+	MAX_FN_LOCALS  = 4
+	MAX_FN_LINES   = 16
+	LINE_POOL_CAP  = 48
+	FN_LINE_STRIDE = 52
+
+	// Transcript & Edit Buffers
+	MAX_HIST      = 24
+	HIST_STRIDE   = 54
+	EDIT_MAX      = 51
+	FS_ENTRY_SIZE = 88
+	MAX_FS_LIST   = 10
+	FILE_IO_CAP   = 2048
+
+	// Tokenizer / AST / Iterative Work-Stack Capacities
+	MAX_TOKS    = 48
+	MAX_NODES   = 112
+	MAX_SUBS    = 48
+	MAX_WORK    = 112
+	MAX_EVAL    = 48
+	MAX_CALLS   = 16
+	MAX_SHADOWS = 80
+	VAL_VOID    = -2
+
+	// Token Kinds
+	TK_EOF          = 0
+	TK_VAL          = 1
+	TK_IDENT        = 2
+	TK_PRIM         = 3
+	TK_ASSIGN       = 4
+	TK_BRANCH       = 5
+	TK_LPAREN       = 6
+	TK_RPAREN       = 7
+	TK_LBRACK       = 8
+	TK_RBRACK       = 9
+	TK_SEMI         = 10
+	TK_REDUCE       = 11
+	TK_SCAN         = 12
+	TK_OUTER        = 13
+	TK_INNER        = 14
+	TK_USER_NILADIC = 15
+	TK_USER_MONADIC = 16
+	TK_USER_DYADIC  = 17
+
+	// AST Node Kinds
+	ND_VAL        = 1
+	ND_VAR        = 2
+	ND_MONAD      = 3
+	ND_DYAD       = 4
+	ND_REDUCE     = 5
+	ND_SCAN       = 6
+	ND_OUTER      = 7
+	ND_INNER      = 8
+	ND_ASSIGN     = 9
+	ND_SUB        = 10
+	ND_SUB_ASSIGN = 11
+	ND_USER_CALL  = 12
+	ND_BRANCH     = 13
+
+	// Work-Stack Instruction Kinds
+	W_EVAL_NODE     = 1
+	W_DO_MONAD      = 2
+	W_DO_DYAD       = 3
+	W_DO_REDUCE     = 4
+	W_DO_SCAN       = 5
+	W_DO_OUTER      = 6
+	W_DO_INNER      = 7
+	W_DO_ASSIGN     = 8
+	W_DO_SUB        = 9
+	W_DO_SUB_ASSIGN = 10
+	W_DO_USER_CALL  = 11
+	W_DO_BRANCH     = 12
+	W_STEP_USER_FN  = 13
+	W_AFTER_FN_LINE = 14
+
+	// UI RGB565 Colors
+	COL_BG        = 0x0841
+	COL_TOP_BG    = 0x10A3
+	COL_TOP_DEF   = 0x3100
+	COL_KB_BG     = 0x1082
+	COL_KEY_APL   = 0x2901
+	COL_KEY_APL_B = 0xFD20
+	COL_KEY_NUM   = 0x1145
+	COL_KEY_LET   = 0x18E3
+	COL_KEY_ACT   = 0x2124
+	COL_KEY_EXE   = 0x0360
+	COL_KEY_BS    = 0x4800
+	COL_INPUT     = 0xFFE0
+	COL_OUTPUT    = 0xFFFF
+	COL_ERR       = 0xF986
+	COL_SYS       = 0x07FF
+	COL_CURSOR    = 0x07E0
+)
+
+// ============================================================================
+// Global State (kept well within LCode's 96-global limit & ~48 KB DRAM1 arena)
+// ============================================================================
+
+var aplGlyphBits [128]byte
+var glyphPix [192]uint16
+
+var valUsed [64]byte
+var valRank [64]byte
+var valLen [64]int
+var valOff [64]int
+var valShape [256]int
+var valPool [1024]int
+var valPoolUsed int = 0
+var gcPin0 int = -1
+var gcPin1 int = -1
+var gcPin2 int = -1
+var gSh [16]int // [0..3]=shape, [4..7]=axisLen, [8..11]=strides, [12..15]=subVals
+
+var symUsed [32]byte
+var symName [384]byte
+var symVal [32]int
+
+var fnUsed [16]byte
+var fnArity [16]byte
+var fnHasRes [16]byte
+var fnLocCnt [16]byte
+var fnLineCnt [16]byte
+var fnName [192]byte
+var fnRes [192]byte
+var fnLhs [192]byte
+var fnRhs [192]byte
+var fnLocNames [768]byte
+var fnLineIdx [256]int16
+var linePoolUsed [48]byte
+var linePool [2496]byte // 48 * 52
+
+var defFnIdx int = -1
+var defLineNum int = 1
+
+var histBuf [1296]byte // 24 * 54
+var histCol [24]uint16
+var histCount int = 0
+var histScroll int = 0
+
+var editBuf [56]byte
+var editLen int = 0
+var editCur int = 0
+var kbVisible int = 1
+var isEvaluating int = 0
+var wsName [16]byte
+
+var tokCnt int = 0
+var tokKind [48]byte
+var tokOp [48]byte
+var tokOp2 [48]byte
+var tokAux [48]int
+
+var nodeCnt int = 0
+var nodeKind [112]byte
+var nodeOp [112]byte
+var nodeOp2 [112]byte
+var nodeA [112]int16
+var nodeB [112]int16
+var nodeAxis [112]int16
+var subList [48]int16
+var subCnt int = 0
+
+var workSP int = 0
+var workKind [112]byte
+var workA [112]int16
+var workB [112]int16
+var workC [112]int16
+
+var evalSP int = 0
+var evalStack [48]int
+
+var callSP int = 0
+var callFn [16]int16
+var callPC [16]int16
+var callShadBase [16]int16
+var callShadCnt [16]int16
+var callResSym [16]int16
+var shadowSP int = 0
+var shadowSym [80]int16
+var shadowVal [80]int16
+
+var aplErr int = 0
+var aplErrMsg [32]byte
+var scratchLine [128]byte
+var numTmpBuf [24]byte
+var colWidths [32]byte
+var fileIoBuf [2048]byte
+var fsEntries [880]byte
+var pathBuf [64]byte
+var kbMap [66]byte
+var lastClickMs int = -1000
+
+var wsIoPos int = 0
+var wsFileOff int = 0
+var wsPathLen int = 0
+var wsReadLen int = 0
+
+// ============================================================================
+// Glyph Bitmaps, Keyboard Map & Byte Helpers
+// ============================================================================
+
+func setGlyphPair(code int, lo4 uint, hi4 uint) {
+	b := (code - 0x80) * 8
+	aplGlyphBits[b+0] = byte(lo4 & 0xFF)
+	aplGlyphBits[b+1] = byte((lo4 >> 8) & 0xFF)
+	aplGlyphBits[b+2] = byte((lo4 >> 16) & 0xFF)
+	aplGlyphBits[b+3] = byte((lo4 >> 24) & 0xFF)
+	aplGlyphBits[b+4] = byte(hi4 & 0xFF)
+	aplGlyphBits[b+5] = byte((hi4 >> 8) & 0xFF)
+	aplGlyphBits[b+6] = byte((hi4 >> 16) & 0xFF)
+	aplGlyphBits[b+7] = byte((hi4 >> 24) & 0xFF)
+}
+
+func initAplGlyphsAndKeyboard() {
+	// 5x8 active pixel box (bit4=col0..bit0=col4, center=0x04; rows 0..7, center=row3)
+	setGlyphPair(CH_HBAR, 0x0000001F, 0x00000000)  // ¯ high minus (row 0)
+	setGlyphPair(CH_TIMES, 0x040A1100, 0x0000110A) // × cross
+	setGlyphPair(CH_DIV, 0x1F000400, 0x00000400)   // ÷ APL division (dot row1, bar row3, dot row5)
+	setGlyphPair(CH_STILE, 0x04040404, 0x04040404) // ∣ APL residue stile (full 8px vertical bar)
+	setGlyphPair(CH_RHO, 0x11110E00, 0x1010101E)   // ⍴ rho
+	setGlyphPair(CH_IOTA, 0x04040C00, 0x00030404)  // ⍳ iota
+	setGlyphPair(CH_LARR, 0x1F080400, 0x00000408)  // ← left arrow
+	setGlyphPair(CH_RARR, 0x1F020400, 0x00000402)  // → right arrow
+	setGlyphPair(CH_DEL, 0x0A111F00, 0x0004040A)   // ∇ DEL
+	setGlyphPair(CH_NE, 0x041F0200, 0x0000081F)    // ≠ not equal
+	setGlyphPair(CH_LE, 0x04080402, 0x001F0002)    // ≤ less or equal
+	setGlyphPair(CH_GE, 0x04020408, 0x001F0008)    // ≥ greater or equal
+	setGlyphPair(CH_JOT, 0x110E0000, 0x00000E11)   // ∘ jot / small circle
+	setGlyphPair(CH_BS, 0x1A0D0700, 0x0000070D)    // ⌫ backspace
+	setGlyphPair(CH_LAMP, 0x11150E00, 0x00110A0E)  // ⍝ lamp
+
+	// Row 0: ⍴ ⍳ + - × ÷ ∣ / \ ← →
+	kbMap[0] = CH_RHO
+	kbMap[1] = CH_IOTA
+	kbMap[2] = '+'
+	kbMap[3] = '-'
+	kbMap[4] = CH_TIMES
+	kbMap[5] = CH_DIV
+	kbMap[6] = CH_STILE
+	kbMap[7] = '/'
+	kbMap[8] = '\\'
+	kbMap[9] = CH_LARR
+	kbMap[10] = CH_RARR
+	// Row 1: = ≠ < ≤ > ≥ ( ) ; , ∇
+	kbMap[11] = '='
+	kbMap[12] = CH_NE
+	kbMap[13] = '<'
+	kbMap[14] = CH_LE
+	kbMap[15] = '>'
+	kbMap[16] = CH_GE
+	kbMap[17] = '('
+	kbMap[18] = ')'
+	kbMap[19] = ';'
+	kbMap[20] = ','
+	kbMap[21] = CH_DEL
+	// Row 2: 1 2 3 4 5 6 7 8 9 0 ¯
+	var i int
+	for i = 0; i < 9; i = i + 1 {
+		kbMap[22+i] = byte('1' + i)
+	}
+	kbMap[31] = '0'
+	kbMap[32] = CH_HBAR
+	// Rows 3..5: QWERTY + [ ] ⌫ ∘ . SPC EXE
+	row3 := "QWERTYUIOP["
+	row4 := "ASDFGHJKL]"
+	row5 := "ZXCVBNM"
+	for i = 0; i < 11; i = i + 1 {
+		kbMap[33+i] = byte(row3[i])
+	}
+	for i = 0; i < 10; i = i + 1 {
+		kbMap[44+i] = byte(row4[i])
+	}
+	kbMap[54] = CH_BS
+	for i = 0; i < 7; i = i + 1 {
+		kbMap[55+i] = byte(row5[i])
+	}
+	kbMap[62] = CH_JOT
+	kbMap[63] = '.'
+	kbMap[64] = ' '
+	kbMap[65] = '\n'
+}
+
+func cstrLenAddr(addr int, maxLen int) int {
+	n := 0
+	for n < maxLen && peek1(addr+n) != 0 {
+		n = n + 1
+	}
+	return n
+}
+
+func cstrEqAddr(a int, b int) int {
+	i := 0
+	for {
+		ca := peek1(a + i)
+		cb := peek1(b + i)
+		if ca != cb {
+			return 0
+		}
+		if ca == 0 {
+			return 1
+		}
+		i = i + 1
+	}
+}
+
+func copyCStrAddr(dst int, src int, capLen int) int {
+	i := 0
+	for i < capLen-1 {
+		ch := peek1(src + i)
+		if ch == 0 {
+			break
+		}
+		poke1(dst+i, ch)
+		i = i + 1
+	}
+	poke1(dst+i, 0)
+	return i
+}
+
+func setStrAddr(dst int, s string, capLen int) int {
+	n := len(s)
+	if n > capLen-1 {
+		n = capLen - 1
+	}
+	var i int
+	for i = 0; i < n; i = i + 1 {
+		poke1(dst+i, int(s[i]))
+	}
+	poke1(dst+n, 0)
+	return n
+}
+
+func appendStrAddr(dst int, pos int, s string, capLen int) int {
+	n := len(s)
+	var i int
+	for i = 0; i < n && pos < capLen-1; i = i + 1 {
+		poke1(dst+pos, int(s[i]))
+		pos = pos + 1
+	}
+	poke1(dst+pos, 0)
+	return pos
+}
+
+func appendByteAddr(dst int, pos int, ch int, capLen int) int {
+	if pos < capLen-1 {
+		poke1(dst+pos, ch)
+		pos = pos + 1
+		poke1(dst+pos, 0)
+	}
+	return pos
+}
+
+func appendAplIntAddr(dst int, pos int, v int, capLen int) int {
+	var tmp [16]byte
+	if v == 0 {
+		return appendByteAddr(dst, pos, '0', capLen)
+	}
+	var u uint
+	if v < 0 {
+		pos = appendByteAddr(dst, pos, CH_HBAR, capLen)
+		u = uint(-(v + 1)) + 1
+	} else {
+		u = uint(v)
+	}
+	n := 0
+	for u > 0 {
+		tmp[n] = byte(uint('0') + (u % 10))
+		u = u / 10
+		n = n + 1
+	}
+	for n > 0 {
+		n = n - 1
+		pos = appendByteAddr(dst, pos, int(tmp[n]), capLen)
+	}
+	return pos
+}
+
+func setAplError(msg string) {
+	if aplErr == 0 {
+		aplErr = 1
+		setStrAddr(int(&aplErrMsg[0]), msg, 32)
+	}
+}
+
+// ============================================================================
+// Integer Array Memory Manager & Sliding Garbage Collector / Compactor
+// ============================================================================
+
+func clearAllValuesAndSyms() {
+	var i int
+	var j int
+	for i = 0; i < MAX_VALS; i = i + 1 {
+		valUsed[i] = 0
+	}
+	valPoolUsed = 0
+	gcPin0 = -1
+	gcPin1 = -1
+	gcPin2 = -1
+	for i = 0; i < MAX_SYMS; i = i + 1 {
+		symUsed[i] = 0
+		symVal[i] = -1
+	}
+	for i = 0; i < MAX_USER_FNS; i = i + 1 {
+		fnUsed[i] = 0
+		for j = 0; j < MAX_FN_LINES; j = j + 1 {
+			fnLineIdx[i*MAX_FN_LINES+j] = -1
+		}
+	}
+	for i = 0; i < LINE_POOL_CAP; i = i + 1 {
+		linePoolUsed[i] = 0
+	}
+	defFnIdx = -1
+	defLineNum = 1
+	callSP = 0
+	shadowSP = 0
+	workSP = 0
+	evalSP = 0
+	setStrAddr(int(&wsName[0]), "CLEAR WS", 16)
+}
+
+func collectGarbageAndCompact() {
+	var mark [128]byte
+	var moved [128]byte
+	var i int
+	var k int
+	for i = 0; i < MAX_SYMS; i = i + 1 {
+		if symUsed[i] != 0 && symVal[i] >= 0 && symVal[i] < MAX_VALS {
+			mark[symVal[i]] = 1
+		}
+	}
+	for i = 0; i < shadowSP; i = i + 1 {
+		k = int(shadowVal[i])
+		if k >= 0 && k < MAX_VALS {
+			mark[k] = 1
+		}
+	}
+	for i = 0; i < evalSP; i = i + 1 {
+		k = evalStack[i]
+		if k >= 0 && k < MAX_VALS {
+			mark[k] = 1
+		}
+	}
+	for i = 0; i < tokCnt; i = i + 1 {
+		if tokKind[i] == TK_VAL && tokAux[i] >= 0 && tokAux[i] < MAX_VALS {
+			mark[tokAux[i]] = 1
+		}
+	}
+	for i = 0; i < nodeCnt; i = i + 1 {
+		if nodeKind[i] == ND_VAL && nodeA[i] >= 0 && int(nodeA[i]) < MAX_VALS {
+			mark[nodeA[i]] = 1
+		}
+	}
+	if gcPin0 >= 0 && gcPin0 < MAX_VALS {
+		mark[gcPin0] = 1
+	}
+	if gcPin1 >= 0 && gcPin1 < MAX_VALS {
+		mark[gcPin1] = 1
+	}
+	if gcPin2 >= 0 && gcPin2 < MAX_VALS {
+		mark[gcPin2] = 1
+	}
+	for i = 0; i < MAX_VALS; i = i + 1 {
+		if mark[i] == 0 {
+			valUsed[i] = 0
+		}
+	}
+
+	writePos := 0
+	best := 0
+	bestOff := 0
+	for {
+		best = -1
+		bestOff = VAL_POOL_CAP + 1
+		for i = 0; i < MAX_VALS; i = i + 1 {
+			if valUsed[i] != 0 && moved[i] == 0 && valLen[i] > 0 && valOff[i] < bestOff {
+				bestOff = valOff[i]
+				best = i
+			}
+		}
+		if best < 0 {
+			break
+		}
+		moved[best] = 1
+		if bestOff != writePos {
+			for k = 0; k < valLen[best]; k = k + 1 {
+				valPool[writePos+k] = valPool[bestOff+k]
+			}
+			valOff[best] = writePos
+		}
+		writePos = writePos + valLen[best]
+	}
+	for i = 0; i < MAX_VALS; i = i + 1 {
+		if valUsed[i] != 0 && valLen[i] == 0 {
+			valOff[i] = 0
+		}
+	}
+	valPoolUsed = writePos
+}
+
+// Allocates an array of rank `rank` reading dimensions from gSh[0..rank-1]
+func allocArrayGSh(rank int) int {
+	if rank < 0 || rank > MAX_RANK {
+		setAplError("RANK ERROR")
+		return -1
+	}
+	total := 1
+	var i int
+	var d int
+	for i = 0; i < rank; i = i + 1 {
+		d = gSh[i]
+		if d < 0 {
+			setAplError("DOMAIN ERROR")
+			return -1
+		}
+		if d == 0 {
+			total = 0
+		} else if total > 0 {
+			if d > VAL_POOL_CAP/total {
+				setAplError("WS FULL")
+				return -1
+			}
+			total = total * d
+		}
+	}
+
+	slot := -1
+	for i = 0; i < MAX_VALS; i = i + 1 {
+		if valUsed[i] == 0 {
+			slot = i
+			break
+		}
+	}
+	if slot < 0 || valPoolUsed+total > VAL_POOL_CAP {
+		collectGarbageAndCompact()
+		slot = -1
+		for i = 0; i < MAX_VALS; i = i + 1 {
+			if valUsed[i] == 0 {
+				slot = i
+				break
+			}
+		}
+		if slot < 0 || valPoolUsed+total > VAL_POOL_CAP {
+			setAplError("WS FULL")
+			return -1
+		}
+	}
+
+	valUsed[slot] = 1
+	valRank[slot] = byte(rank)
+	valLen[slot] = total
+	valOff[slot] = valPoolUsed
+	for i = 0; i < MAX_RANK; i = i + 1 {
+		if i < rank {
+			valShape[slot*MAX_RANK+i] = gSh[i]
+		} else {
+			valShape[slot*MAX_RANK+i] = 0
+		}
+	}
+	for i = 0; i < total; i = i + 1 {
+		valPool[valPoolUsed+i] = 0
+	}
+	valPoolUsed = valPoolUsed + total
+	return slot
+}
+
+func allocScalar(v int) int {
+	id := allocArrayGSh(0)
+	if id >= 0 {
+		valPool[valOff[id]] = v
+	}
+	return id
+}
+
+func allocVec(n int) int {
+	gSh[0] = n
+	return allocArrayGSh(1)
+}
+
+func cloneVal(id int) int {
+	if id < 0 {
+		return -1
+	}
+	gcPin2 = id
+	r := int(valRank[id])
+	var i int
+	for i = 0; i < r; i = i + 1 {
+		gSh[i] = valShape[id*MAX_RANK+i]
+	}
+	dst := allocArrayGSh(r)
+	gcPin2 = -1
+	if dst < 0 {
+		return -1
+	}
+	ln := valLen[id]
+	sOff := valOff[id]
+	dOff := valOff[dst]
+	for i = 0; i < ln; i = i + 1 {
+		valPool[dOff+i] = valPool[sOff+i]
+	}
+	return dst
+}
+
+// ============================================================================
+// IBM APL\360 Scalar & Array Primitives (0-Index Origin)
+// ============================================================================
+
+func evalScalarMonad(op int, y int) int {
+	if op == OP_ADD {
+		return y
+	}
+	if op == OP_SUB {
+		return -y
+	}
+	if op == OP_MUL {
+		if y > 0 {
+			return 1
+		}
+		if y < 0 {
+			return -1
+		}
+		return 0
+	}
+	if op == OP_DIV {
+		if y == 0 {
+			setAplError("DOMAIN ERROR")
+			return 0
+		}
+		return 1 / y
+	}
+	if op == OP_RES {
+		if y < 0 {
+			return -y
+		}
+		return y
+	}
+	setAplError("DOMAIN ERROR")
+	return 0
+}
+
+func evalScalarDyad(op int, x int, y int) int {
+	if op == OP_ADD {
+		return x + y
+	}
+	if op == OP_SUB {
+		return x - y
+	}
+	if op == OP_MUL {
+		return x * y
+	}
+	if op == OP_DIV {
+		if y == 0 {
+			setAplError("DOMAIN ERROR")
+			return 0
+		}
+		return x / y
+	}
+	if op == OP_RES {
+		if x == 0 {
+			return y
+		}
+		r := y % x
+		if r != 0 && ((r < 0) != (x < 0)) {
+			r = r + x
+		}
+		return r
+	}
+	if op == OP_POW {
+		if y == 0 {
+			return 1
+		}
+		if y < 0 {
+			if x == 0 {
+				setAplError("DOMAIN ERROR")
+				return 0
+			}
+			if x == 1 {
+				return 1
+			}
+			if x == -1 {
+				if (y & 1) == 0 {
+					return 1
+				}
+				return -1
+			}
+			return 0
+		}
+		acc := 1
+		for y > 0 {
+			if (y & 1) != 0 {
+				acc = acc * x
+			}
+			y = y >> 1
+			if y > 0 {
+				x = x * x
+			}
+		}
+		return acc
+	}
+	if op == OP_EQ {
+		if x == y {
+			return 1
+		}
+		return 0
+	}
+	if op == OP_NE {
+		if x != y {
+			return 1
+		}
+		return 0
+	}
+	if op == OP_LT {
+		if x < y {
+			return 1
+		}
+		return 0
+	}
+	if op == OP_LE {
+		if x <= y {
+			return 1
+		}
+		return 0
+	}
+	if op == OP_GT {
+		if x > y {
+			return 1
+		}
+		return 0
+	}
+	if op == OP_GE {
+		if x >= y {
+			return 1
+		}
+		return 0
+	}
+	setAplError("SYNTAX ERROR")
+	return 0
+}
+
+func applyMonadicPrim(op int, yId int) int {
+	gcPin0 = yId
+	r := int(valRank[yId])
+	ln := valLen[yId]
+	var i int
+	var res int
+
+	if op == OP_RHO {
+		res = allocVec(r)
+		gcPin0 = -1
+		if res >= 0 {
+			for i = 0; i < r; i = i + 1 {
+				valPool[valOff[res]+i] = valShape[yId*MAX_RANK+i]
+			}
+		}
+		return res
+	}
+	if op == OP_IOTA {
+		if r > 1 {
+			gcPin0 = -1
+			setAplError("RANK ERROR")
+			return -1
+		}
+		if ln != 1 {
+			gcPin0 = -1
+			setAplError("LENGTH ERROR")
+			return -1
+		}
+		i = valPool[valOff[yId]]
+		if i < 0 {
+			gcPin0 = -1
+			setAplError("DOMAIN ERROR")
+			return -1
+		}
+		res = allocVec(i)
+		gcPin0 = -1
+		if res >= 0 {
+			ln = valLen[res]
+			for i = 0; i < ln; i = i + 1 {
+				valPool[valOff[res]+i] = i
+			}
+		}
+		return res
+	}
+	if op == OP_COMMA {
+		res = allocVec(ln)
+		gcPin0 = -1
+		if res >= 0 {
+			for i = 0; i < ln; i = i + 1 {
+				valPool[valOff[res]+i] = valPool[valOff[yId]+i]
+			}
+		}
+		return res
+	}
+	if op >= OP_ADD && op <= OP_RES {
+		for i = 0; i < r; i = i + 1 {
+			gSh[i] = valShape[yId*MAX_RANK+i]
+		}
+		res = allocArrayGSh(r)
+		gcPin0 = -1
+		if res >= 0 {
+			for i = 0; i < ln; i = i + 1 {
+				valPool[valOff[res]+i] = evalScalarMonad(op, valPool[valOff[yId]+i])
+				if aplErr != 0 {
+					return -1
+				}
+			}
+		}
+		return res
+	}
+	gcPin0 = -1
+	setAplError("SYNTAX ERROR")
+	return -1
+}
+
+func applyDyadicPrim(op int, xId int, yId int, axisArg int) int {
+	gcPin0 = xId
+	gcPin1 = yId
+	rx := int(valRank[xId])
+	ry := int(valRank[yId])
+	lx := valLen[xId]
+	ly := valLen[yId]
+	var i int
+	var k int
+	var m int
+	var o int
+	var res int
+	var dOff int
+	var outer int
+	var inner int
+
+	// Outer product encoded as op >= 100 && op < 200
+	if op >= 100 && op < 200 {
+		op = op - 100
+		if rx+ry > MAX_RANK {
+			gcPin0 = -1
+			gcPin1 = -1
+			setAplError("RANK ERROR")
+			return -1
+		}
+		for i = 0; i < rx; i = i + 1 {
+			gSh[i] = valShape[xId*MAX_RANK+i]
+		}
+		for i = 0; i < ry; i = i + 1 {
+			gSh[rx+i] = valShape[yId*MAX_RANK+i]
+		}
+		res = allocArrayGSh(rx + ry)
+		gcPin0 = -1
+		gcPin1 = -1
+		if res >= 0 {
+			dOff = valOff[res]
+			for i = 0; i < lx; i = i + 1 {
+				for k = 0; k < ly; k = k + 1 {
+					valPool[dOff] = evalScalarDyad(op, valPool[valOff[xId]+i], valPool[valOff[yId]+k])
+					if aplErr != 0 {
+						return -1
+					}
+					dOff = dOff + 1
+				}
+			}
+		}
+		return res
+	}
+
+	// Inner product encoded as op >= 200 (opF = op - 200, opG = axisArg)
+	if op >= 200 {
+		op = op - 200
+		if rx == 0 || ry == 0 {
+			res = applyDyadicPrim(axisArg, xId, yId, -1)
+			if res < 0 {
+				return -1
+			}
+			return applyReduceOrScan(op, res, 0, 0)
+		}
+		if rx+ry-2 > MAX_RANK {
+			gcPin0 = -1
+			gcPin1 = -1
+			setAplError("RANK ERROR")
+			return -1
+		}
+		m = valShape[xId*MAX_RANK+(rx-1)]
+		if m != valShape[yId*MAX_RANK+0] {
+			gcPin0 = -1
+			gcPin1 = -1
+			setAplError("LENGTH ERROR")
+			return -1
+		}
+		dOff = 0
+		outer = 1
+		inner = 1
+		for i = 0; i < rx-1; i = i + 1 {
+			gSh[dOff] = valShape[xId*MAX_RANK+i]
+			outer = outer * gSh[dOff]
+			dOff = dOff + 1
+		}
+		for i = 1; i < ry; i = i + 1 {
+			gSh[dOff] = valShape[yId*MAX_RANK+i]
+			inner = inner * gSh[dOff]
+			dOff = dOff + 1
+		}
+		res = allocArrayGSh(dOff)
+		gcPin0 = -1
+		gcPin1 = -1
+		if res < 0 {
+			return -1
+		}
+		dOff = 0
+		if op == OP_MUL || op == OP_DIV || op == OP_POW || op == OP_EQ || op == OP_LE || op == OP_GE {
+			dOff = 1
+		}
+		for o = 0; o < outer; o = o + 1 {
+			for k = 0; k < inner; k = k + 1 {
+				lx = dOff
+				if m > 0 {
+					lx = evalScalarDyad(axisArg, valPool[valOff[xId]+o*m+(m-1)], valPool[valOff[yId]+(m-1)*inner+k])
+					if aplErr != 0 {
+						return -1
+					}
+					for i = m - 2; i >= 0; i = i - 1 {
+						lx = evalScalarDyad(op, evalScalarDyad(axisArg, valPool[valOff[xId]+o*m+i], valPool[valOff[yId]+i*inner+k]), lx)
+						if aplErr != 0 {
+							return -1
+						}
+					}
+				}
+				valPool[valOff[res]+o*inner+k] = lx
+			}
+		}
+		return res
+	}
+
+	if op == OP_SLASH || op == OP_BSLASH {
+		if rx > 1 {
+			gcPin0 = -1
+			gcPin1 = -1
+			setAplError("RANK ERROR")
+			return -1
+		}
+		if ry == 0 {
+			m = valPool[valOff[yId]]
+			k = 0
+			for i = 0; i < lx; i = i + 1 {
+				outer = valPool[valOff[xId]+i]
+				if outer < 0 {
+					gcPin0 = -1
+					gcPin1 = -1
+					setAplError("DOMAIN ERROR")
+					return -1
+				}
+				if op == OP_SLASH || outer > 0 {
+					k = k + outer
+				} else {
+					k = k + 1
+				}
+			}
+			res = allocVec(k)
+			gcPin0 = -1
+			gcPin1 = -1
+			if res >= 0 {
+				dOff = valOff[res]
+				for i = 0; i < lx; i = i + 1 {
+					outer = valPool[valOff[xId]+i]
+					if op == OP_BSLASH && outer == 0 {
+						valPool[dOff] = 0
+						dOff = dOff + 1
+					} else {
+						for o = 0; o < outer; o = o + 1 {
+							valPool[dOff] = m
+							dOff = dOff + 1
+						}
+					}
+				}
+			}
+			return res
+		}
+		if axisArg < 0 {
+			axisArg = ry - 1
+		} else if axisArg >= ry {
+			gcPin0 = -1
+			gcPin1 = -1
+			setAplError("INDEX ERROR")
+			return -1
+		}
+		ly = valShape[yId*MAX_RANK+axisArg]
+		outer = 1
+		inner = 1
+		for i = 0; i < ry; i = i + 1 {
+			gSh[i] = valShape[yId*MAX_RANK+i]
+			if i < axisArg {
+				outer = outer * gSh[i]
+			} else if i > axisArg {
+				inner = inner * gSh[i]
+			}
+		}
+		if op == OP_SLASH {
+			if rx != 0 && lx != ly {
+				gcPin0 = -1
+				gcPin1 = -1
+				setAplError("LENGTH ERROR")
+				return -1
+			}
+			k = 0
+			if rx == 0 {
+				m = valPool[valOff[xId]]
+				if m < 0 {
+					gcPin0 = -1
+					gcPin1 = -1
+					setAplError("DOMAIN ERROR")
+					return -1
+				}
+				k = ly * m
+			} else {
+				for i = 0; i < lx; i = i + 1 {
+					m = valPool[valOff[xId]+i]
+					if m < 0 {
+						gcPin0 = -1
+						gcPin1 = -1
+						setAplError("DOMAIN ERROR")
+						return -1
+					}
+					k = k + m
+				}
+			}
+			gSh[axisArg] = k
+			res = allocArrayGSh(ry)
+			gcPin0 = -1
+			gcPin1 = -1
+			if res >= 0 {
+				dOff = valOff[res]
+				for o = 0; o < outer; o = o + 1 {
+					for k = 0; k < ly; k = k + 1 {
+						lx = valPool[valOff[xId]]
+						if rx != 0 {
+							lx = valPool[valOff[xId]+k]
+						}
+						for i = 0; i < lx; i = i + 1 {
+							for m = 0; m < inner; m = m + 1 {
+								valPool[dOff] = valPool[valOff[yId]+(o*ly+k)*inner+m]
+								dOff = dOff + 1
+							}
+						}
+					}
+				}
+			}
+			return res
+		}
+		k = 0
+		for i = 0; i < lx; i = i + 1 {
+			m = valPool[valOff[xId]+i]
+			if m != 0 && m != 1 {
+				gcPin0 = -1
+				gcPin1 = -1
+				setAplError("DOMAIN ERROR")
+				return -1
+			}
+			k = k + m
+		}
+		if k != ly {
+			gcPin0 = -1
+			gcPin1 = -1
+			setAplError("LENGTH ERROR")
+			return -1
+		}
+		gSh[axisArg] = lx
+		res = allocArrayGSh(ry)
+		gcPin0 = -1
+		gcPin1 = -1
+		if res >= 0 {
+			dOff = valOff[res]
+			for o = 0; o < outer; o = o + 1 {
+				rx = 0
+				for k = 0; k < lx; k = k + 1 {
+					if valPool[valOff[xId]+k] != 0 {
+						for m = 0; m < inner; m = m + 1 {
+							valPool[dOff] = valPool[valOff[yId]+(o*ly+rx)*inner+m]
+							dOff = dOff + 1
+						}
+						rx = rx + 1
+					} else {
+						for m = 0; m < inner; m = m + 1 {
+							valPool[dOff] = 0
+							dOff = dOff + 1
+						}
+					}
+				}
+			}
+		}
+		return res
+	}
+
+	if op == OP_RHO {
+		if rx > 1 || lx > MAX_RANK {
+			gcPin0 = -1
+			gcPin1 = -1
+			setAplError("RANK ERROR")
+			return -1
+		}
+		if lx == 0 {
+			i = 0
+			if ly > 0 {
+				i = valPool[valOff[yId]]
+			}
+			gcPin0 = -1
+			gcPin1 = -1
+			return allocScalar(i)
+		}
+		for i = 0; i < lx; i = i + 1 {
+			gSh[i] = valPool[valOff[xId]+i]
+		}
+		res = allocArrayGSh(lx)
+		gcPin0 = -1
+		gcPin1 = -1
+		if res >= 0 && valLen[res] > 0 && ly > 0 {
+			dOff = valOff[res]
+			for i = 0; i < valLen[res]; i = i + 1 {
+				valPool[dOff+i] = valPool[valOff[yId]+(i%ly)]
+			}
+		}
+		return res
+	}
+
+	if op == OP_IOTA {
+		if rx > 1 {
+			gcPin0 = -1
+			gcPin1 = -1
+			setAplError("RANK ERROR")
+			return -1
+		}
+		for i = 0; i < ry; i = i + 1 {
+			gSh[i] = valShape[yId*MAX_RANK+i]
+		}
+		res = allocArrayGSh(ry)
+		gcPin0 = -1
+		gcPin1 = -1
+		if res >= 0 {
+			dOff = valOff[res]
+			for i = 0; i < ly; i = i + 1 {
+				outer = valPool[valOff[yId]+i]
+				inner = lx
+				for k = 0; k < lx; k = k + 1 {
+					if valPool[valOff[xId]+k] == outer {
+						inner = k
+						break
+					}
+				}
+				valPool[dOff+i] = inner
+			}
+		}
+		return res
+	}
+
+	if op == OP_COMMA {
+		if rx <= 1 && ry <= 1 {
+			res = allocVec(lx + ly)
+			gcPin0 = -1
+			gcPin1 = -1
+			if res >= 0 {
+				dOff = valOff[res]
+				for i = 0; i < lx; i = i + 1 {
+					valPool[dOff+i] = valPool[valOff[xId]+i]
+				}
+				for i = 0; i < ly; i = i + 1 {
+					valPool[dOff+lx+i] = valPool[valOff[yId]+i]
+				}
+			}
+			return res
+		}
+		if rx != ry {
+			gcPin0 = -1
+			gcPin1 = -1
+			setAplError("RANK ERROR")
+			return -1
+		}
+		if axisArg < 0 {
+			axisArg = rx - 1
+		} else if axisArg >= rx {
+			gcPin0 = -1
+			gcPin1 = -1
+			setAplError("INDEX ERROR")
+			return -1
+		}
+		outer = 1
+		inner = 1
+		for i = 0; i < rx; i = i + 1 {
+			if i == axisArg {
+				gSh[i] = valShape[xId*MAX_RANK+i] + valShape[yId*MAX_RANK+i]
+			} else {
+				if valShape[xId*MAX_RANK+i] != valShape[yId*MAX_RANK+i] {
+					gcPin0 = -1
+					gcPin1 = -1
+					setAplError("LENGTH ERROR")
+					return -1
+				}
+				gSh[i] = valShape[xId*MAX_RANK+i]
+				if i < axisArg {
+					outer = outer * gSh[i]
+				} else {
+					inner = inner * gSh[i]
+				}
+			}
+		}
+		res = allocArrayGSh(rx)
+		gcPin0 = -1
+		gcPin1 = -1
+		if res >= 0 {
+			lx = valShape[xId*MAX_RANK+axisArg] * inner
+			ly = valShape[yId*MAX_RANK+axisArg] * inner
+			dOff = valOff[res]
+			for k = 0; k < outer; k = k + 1 {
+				for i = 0; i < lx; i = i + 1 {
+					valPool[dOff] = valPool[valOff[xId]+k*lx+i]
+					dOff = dOff + 1
+				}
+				for i = 0; i < ly; i = i + 1 {
+					valPool[dOff] = valPool[valOff[yId]+k*ly+i]
+					dOff = dOff + 1
+				}
+			}
+		}
+		return res
+	}
+
+	if op >= OP_ADD && op <= OP_GE {
+		outer = 0 // xStep (0 if scalar-extended, 1 otherwise)
+		inner = 0 // yStep (0 if scalar-extended, 1 otherwise)
+		if !(rx == 0 || (rx == 1 && lx == 1 && ry >= 1)) {
+			outer = 1
+		}
+		if !(ry == 0 || (ry == 1 && ly == 1 && rx >= 1)) {
+			inner = 1
+		}
+		if outer == 0 && inner == 0 {
+			k = evalScalarDyad(op, valPool[valOff[xId]], valPool[valOff[yId]])
+			gcPin0 = -1
+			gcPin1 = -1
+			if aplErr != 0 {
+				return -1
+			}
+			if rx == 0 && ry == 0 {
+				return allocScalar(k)
+			}
+			res = allocVec(1)
+			if res >= 0 {
+				valPool[valOff[res]] = k
+			}
+			return res
+		}
+		if outer != 0 && inner != 0 {
+			if rx != ry {
+				gcPin0 = -1
+				gcPin1 = -1
+				setAplError("RANK ERROR")
+				return -1
+			}
+			for i = 0; i < rx; i = i + 1 {
+				if valShape[xId*MAX_RANK+i] != valShape[yId*MAX_RANK+i] {
+					gcPin0 = -1
+					gcPin1 = -1
+					setAplError("LENGTH ERROR")
+					return -1
+				}
+			}
+		}
+		m = xId
+		if outer == 0 {
+			m = yId
+		}
+		k = int(valRank[m])
+		for i = 0; i < k; i = i + 1 {
+			gSh[i] = valShape[m*MAX_RANK+i]
+		}
+		res = allocArrayGSh(k)
+		gcPin0 = -1
+		gcPin1 = -1
+		if res >= 0 {
+			dOff = valOff[res]
+			lx = valLen[res]
+			for i = 0; i < lx; i = i + 1 {
+				valPool[dOff+i] = evalScalarDyad(op, valPool[valOff[xId]+i*outer], valPool[valOff[yId]+i*inner])
+				if aplErr != 0 {
+					return -1
+				}
+			}
+		}
+		return res
+	}
+
+	gcPin0 = -1
+	gcPin1 = -1
+	setAplError("SYNTAX ERROR")
+	return -1
+}
+
+func applyReduceOrScan(op int, yId int, axisArg int, isScan int) int {
+	if int(valRank[yId]) == 0 || (isScan != 0 && valLen[yId] == 0) {
+		return cloneVal(yId)
+	}
+	if axisArg < 0 {
+		axisArg = int(valRank[yId]) - 1
+	} else if axisArg >= int(valRank[yId]) {
+		setAplError("INDEX ERROR")
+		return -1
+	}
+	gcPin0 = yId
+	outR := 0
+	outer := 1
+	inner := 1
+	var i int
+	var k int
+	var m int
+	var o int
+	for i = 0; i < int(valRank[yId]); i = i + 1 {
+		k = valShape[yId*MAX_RANK+i]
+		if isScan != 0 || i != axisArg {
+			gSh[outR] = k
+			outR = outR + 1
+		}
+		if i < axisArg {
+			outer = outer * k
+		} else if i > axisArg {
+			inner = inner * k
+		}
+	}
+	outR = allocArrayGSh(outR)
+	gcPin0 = -1
+	if outR < 0 {
+		return -1
+	}
+	axisArg = valShape[yId*MAX_RANK+axisArg]
+	if isScan == 0 {
+		i = 0
+		if op == OP_MUL || op == OP_DIV || op == OP_POW || op == OP_EQ || op == OP_LE || op == OP_GE {
+			i = 1
+		}
+		for o = 0; o < outer; o = o + 1 {
+			for m = 0; m < inner; m = m + 1 {
+				isScan = i
+				if axisArg > 0 {
+					isScan = valPool[valOff[yId]+(o*axisArg+(axisArg-1))*inner+m]
+					for k = axisArg - 2; k >= 0; k = k - 1 {
+						isScan = evalScalarDyad(op, valPool[valOff[yId]+(o*axisArg+k)*inner+m], isScan)
+						if aplErr != 0 {
+							return -1
+						}
+					}
+				}
+				valPool[valOff[outR]+o*inner+m] = isScan
+			}
+		}
+	} else {
+		for o = 0; o < outer; o = o + 1 {
+			for m = 0; m < inner; m = m + 1 {
+				for i = 0; i < axisArg; i = i + 1 {
+					isScan = valPool[valOff[yId]+(o*axisArg+i)*inner+m]
+					for k = i - 1; k >= 0; k = k - 1 {
+						isScan = evalScalarDyad(op, valPool[valOff[yId]+(o*axisArg+k)*inner+m], isScan)
+						if aplErr != 0 {
+							return -1
+						}
+					}
+					valPool[valOff[outR]+(o*axisArg+i)*inner+m] = isScan
+				}
+			}
+		}
+	}
+	return outR
+}
+
+// Subscript read/write using gSh[12..15] for subIds, gSh[4..7] for axisLen, gSh[8..11] for strides
+func evalSubscriptOp(isWrite int, arrOrSym int, subN int, rhsId int) int {
+	arrId := arrOrSym
+	if isWrite != 0 {
+		if arrOrSym < 0 || arrOrSym >= MAX_SYMS || symUsed[arrOrSym] == 0 || symVal[arrOrSym] < 0 {
+			setAplError("VALUE ERROR")
+			return -1
+		}
+		arrId = cloneVal(symVal[arrOrSym])
+		if arrId < 0 {
+			return -1
+		}
+		symVal[arrOrSym] = arrId
+	}
+
+	r := int(valRank[arrId])
+	if r == 0 || subN != r {
+		setAplError("RANK ERROR")
+		return -1
+	}
+	outR := 0
+	total := 1
+	var a int
+	var k int
+	var sid int
+	var idx int
+	k = 1
+	for a = r - 1; a >= 0; a = a - 1 {
+		gSh[8+a] = k
+		k = k * valShape[arrId*MAX_RANK+a]
+	}
+	for a = 0; a < r; a = a + 1 {
+		sid = gSh[12+a]
+		idx = valShape[arrId*MAX_RANK+a]
+		if sid < 0 {
+			if isWrite == 0 {
+				if outR >= MAX_RANK {
+					setAplError("RANK ERROR")
+					return -1
+				}
+				gSh[outR] = idx
+				outR = outR + 1
+			}
+			gSh[4+a] = idx
+		} else {
+			if isWrite == 0 {
+				if outR+int(valRank[sid]) > MAX_RANK {
+					setAplError("RANK ERROR")
+					return -1
+				}
+				for k = 0; k < int(valRank[sid]); k = k + 1 {
+					gSh[outR] = valShape[sid*MAX_RANK+k]
+					outR = outR + 1
+				}
+			}
+			gSh[4+a] = valLen[sid]
+			for k = 0; k < valLen[sid]; k = k + 1 {
+				if valPool[valOff[sid]+k] < 0 || valPool[valOff[sid]+k] >= idx {
+					setAplError("INDEX ERROR")
+					return -1
+				}
+			}
+		}
+		total = total * gSh[4+a]
+	}
+
+	res := rhsId
+	if isWrite == 0 {
+		gcPin0 = arrId
+		res = allocArrayGSh(outR)
+		gcPin0 = -1
+		if res < 0 {
+			return -1
+		}
+		total = valLen[res]
+	} else {
+		if valRank[rhsId] != 0 && valLen[rhsId] != 1 && valLen[rhsId] != total {
+			setAplError("LENGTH ERROR")
+			return -1
+		}
+	}
+
+	var flat int
+	var rem int
+	for flat = 0; flat < total; flat = flat + 1 {
+		rem = flat
+		idx = 0
+		for a = r - 1; a >= 0; a = a - 1 {
+			k = rem % gSh[4+a]
+			rem = rem / gSh[4+a]
+			sid = gSh[12+a]
+			if sid >= 0 {
+				k = valPool[valOff[sid]+k]
+			}
+			idx = idx + k*gSh[8+a]
+		}
+		if isWrite == 0 {
+			valPool[valOff[res]+flat] = valPool[valOff[arrId]+idx]
+		} else if valRank[rhsId] == 0 || valLen[rhsId] == 1 {
+			valPool[valOff[arrId]+idx] = valPool[valOff[rhsId]]
+		} else {
+			valPool[valOff[arrId]+idx] = valPool[valOff[rhsId]+flat]
+		}
+	}
+	if isWrite != 0 {
+		return cloneVal(rhsId)
+	}
+	return res
+}
+
+// ============================================================================
+// Scrollback Transcript & IBM APL\360 Array Pretty-Printer
+// ============================================================================
+
+func pushHistRawSpan(addr int, lenBytes int, col int) {
+	var i int
+	if histCount >= MAX_HIST {
+		for i = 0; i < MAX_HIST-1; i = i + 1 {
+			memcpy(int(&histBuf[i*HIST_STRIDE]), int(&histBuf[(i+1)*HIST_STRIDE]), HIST_STRIDE)
+			histCol[i] = histCol[i+1]
+		}
+		histCount = MAX_HIST - 1
+	}
+	i = int(&histBuf[histCount*HIST_STRIDE])
+	if lenBytes > COLS {
+		lenBytes = COLS
+	}
+	if lenBytes > 0 {
+		memcpy(i, addr, lenBytes)
+	}
+	poke1(i+lenBytes, 0)
+	histCol[histCount] = uint16(col)
+	histCount = histCount + 1
+	histScroll = 0
+}
+
+func pushHistAddr(addr int, col int) {
+	total := cstrLenAddr(addr, 512)
+	if total == 0 {
+		pushHistRawSpan(addr, 0, col)
+		return
+	}
+	off := 0
+	chunk := 0
+	for off < total {
+		chunk = total - off
+		if chunk > COLS {
+			chunk = COLS
+		}
+		pushHistRawSpan(addr+off, chunk, col)
+		off = off + chunk
+	}
+}
+
+func pushHistStr(s string, col int) {
+	setStrAddr(int(&scratchLine[0]), s, 128)
+	pushHistAddr(int(&scratchLine[0]), col)
+}
+
+func printAplValue(id int) {
+	if id < 0 || id >= MAX_VALS || valUsed[id] == 0 {
+		return
+	}
+	r := int(valRank[id])
+	ln := valLen[id]
+	off := valOff[id]
+	var pos int
+	var i int
+	var c int
+	var w int
+	var colW int
+
+	if r == 0 {
+		appendAplIntAddr(int(&scratchLine[0]), 0, valPool[off], 128)
+		pushHistAddr(int(&scratchLine[0]), COL_OUTPUT)
+		return
+	}
+	if ln == 0 {
+		poke1(int(&scratchLine[0]), 0)
+		pushHistRawSpan(int(&scratchLine[0]), 0, COL_OUTPUT)
+		return
+	}
+	if r == 1 {
+		pos = 0
+		for i = 0; i < ln; i = i + 1 {
+			w = appendAplIntAddr(int(&numTmpBuf[0]), 0, valPool[off+i], 24)
+			colW = w
+			if pos > 0 {
+				colW = colW + 1
+			}
+			if pos > 0 && pos+colW > COLS {
+				pushHistRawSpan(int(&scratchLine[0]), pos, COL_OUTPUT)
+				pos = 0
+			}
+			if pos > 0 {
+				poke1(int(&scratchLine[0])+pos, ' ')
+				pos = pos + 1
+			}
+			memcpy(int(&scratchLine[0])+pos, int(&numTmpBuf[0]), w)
+			pos = pos + w
+		}
+		if pos > 0 {
+			pushHistRawSpan(int(&scratchLine[0]), pos, COL_OUTPUT)
+		}
+		return
+	}
+
+	cols := valShape[id*MAX_RANK+(r-1)]
+	rows := ln / cols
+	if cols <= 32 {
+		for c = 0; c < cols; c = c + 1 {
+			colW = 1
+			for i = 0; i < rows; i = i + 1 {
+				w = appendAplIntAddr(int(&numTmpBuf[0]), 0, valPool[off+i*cols+c], 24)
+				if w > colW {
+					colW = w
+				}
+			}
+			colWidths[c] = byte(colW)
+		}
+	}
+
+	planeRows := valShape[id*MAX_RANK+(r-2)]
+	for i = 0; i < rows; i = i + 1 {
+		if r >= 3 && i > 0 && (i%planeRows) == 0 {
+			poke1(int(&scratchLine[0]), 0)
+			pushHistRawSpan(int(&scratchLine[0]), 0, COL_OUTPUT)
+		}
+		pos = 0
+		for c = 0; c < cols; c = c + 1 {
+			w = appendAplIntAddr(int(&numTmpBuf[0]), 0, valPool[off+i*cols+c], 24)
+			colW = w
+			if cols <= 32 {
+				colW = int(colWidths[c])
+			}
+			if pos > 0 && pos+colW+1 > COLS {
+				pushHistRawSpan(int(&scratchLine[0]), pos, COL_OUTPUT)
+				pos = 0
+			}
+			if pos > 0 {
+				poke1(int(&scratchLine[0])+pos, ' ')
+				pos = pos + 1
+			}
+			for colW > w && pos < COLS {
+				poke1(int(&scratchLine[0])+pos, ' ')
+				pos = pos + 1
+				colW = colW - 1
+			}
+			memcpy(int(&scratchLine[0])+pos, int(&numTmpBuf[0]), w)
+			pos = pos + w
+		}
+		pushHistRawSpan(int(&scratchLine[0]), pos, COL_OUTPUT)
+	}
+}
+
+// ============================================================================
+// Symbol Table & ∇ (DEL) User-Defined Function Table
+// ============================================================================
+
+func findSym(nameAddr int) int {
+	var i int
+	for i = 0; i < MAX_SYMS; i = i + 1 {
+		if symUsed[i] != 0 && cstrEqAddr(int(&symName[i*NAME_STRIDE]), nameAddr) != 0 {
+			return i
+		}
+	}
+	return -1
+}
+
+func internSym(nameAddr int) int {
+	i := findSym(nameAddr)
+	if i >= 0 {
+		return i
+	}
+	for i = 0; i < MAX_SYMS; i = i + 1 {
+		if symUsed[i] == 0 {
+			symUsed[i] = 1
+			copyCStrAddr(int(&symName[i*NAME_STRIDE]), nameAddr, NAME_STRIDE)
+			symVal[i] = -1
+			return i
+		}
+	}
+	setAplError("WS FULL")
+	return -1
+}
+
+func findUserFn(nameAddr int) int {
+	var i int
+	for i = 0; i < MAX_USER_FNS; i = i + 1 {
+		if fnUsed[i] != 0 && cstrEqAddr(int(&fnName[i*NAME_STRIDE]), nameAddr) != 0 {
+			return i
+		}
+	}
+	return -1
+}
+
+func setFnLineText(fIdx int, line1Based int, textAddr int) int {
+	if line1Based < 1 || line1Based > MAX_FN_LINES {
+		setAplError("DEFN ERROR")
+		return 0
+	}
+	var k int
+	var m int
+	li := int(fnLineIdx[fIdx*MAX_FN_LINES+(line1Based-1)])
+	if li < 0 {
+		for k = 0; k < LINE_POOL_CAP; k = k + 1 {
+			if linePoolUsed[k] == 0 {
+				li = k
+				linePoolUsed[k] = 1
+				fnLineIdx[fIdx*MAX_FN_LINES+(line1Based-1)] = k
+				break
+			}
+		}
+		if li < 0 {
+			setAplError("WS FULL")
+			return 0
+		}
+	}
+	copyCStrAddr(int(&linePool[li*FN_LINE_STRIDE]), textAddr, FN_LINE_STRIDE)
+	if line1Based > int(fnLineCnt[fIdx]) {
+		for m = int(fnLineCnt[fIdx]); m < line1Based-1; m = m + 1 {
+			if fnLineIdx[fIdx*MAX_FN_LINES+m] < 0 {
+				for k = 0; k < LINE_POOL_CAP; k = k + 1 {
+					if linePoolUsed[k] == 0 {
+						linePoolUsed[k] = 1
+						poke1(int(&linePool[k*FN_LINE_STRIDE]), 0)
+						fnLineIdx[fIdx*MAX_FN_LINES+m] = k
+						break
+					}
+				}
+			}
+		}
+		fnLineCnt[fIdx] = byte(line1Based)
+	}
+	return 1
+}
+
+func listUserFn(fIdx int) {
+	dst := int(&scratchLine[0])
+	pos := 0
+	var i int
+	var n int
+	pos = appendByteAddr(dst, pos, CH_DEL, 128)
+	pos = appendByteAddr(dst, pos, ' ', 128)
+	if fnHasRes[fIdx] != 0 {
+		n = cstrLenAddr(int(&fnRes[fIdx*NAME_STRIDE]), NAME_STRIDE)
+		memcpy(dst+pos, int(&fnRes[fIdx*NAME_STRIDE]), n)
+		pos = pos + n
+		pos = appendByteAddr(dst, pos, CH_LARR, 128)
+	}
+	if int(fnArity[fIdx]) == 2 {
+		n = cstrLenAddr(int(&fnLhs[fIdx*NAME_STRIDE]), NAME_STRIDE)
+		memcpy(dst+pos, int(&fnLhs[fIdx*NAME_STRIDE]), n)
+		pos = pos + n
+		pos = appendByteAddr(dst, pos, ' ', 128)
+	}
+	n = cstrLenAddr(int(&fnName[fIdx*NAME_STRIDE]), NAME_STRIDE)
+	memcpy(dst+pos, int(&fnName[fIdx*NAME_STRIDE]), n)
+	pos = pos + n
+	if int(fnArity[fIdx]) >= 1 {
+		pos = appendByteAddr(dst, pos, ' ', 128)
+		n = cstrLenAddr(int(&fnRhs[fIdx*NAME_STRIDE]), NAME_STRIDE)
+		memcpy(dst+pos, int(&fnRhs[fIdx*NAME_STRIDE]), n)
+		pos = pos + n
+	}
+	for i = 0; i < int(fnLocCnt[fIdx]); i = i + 1 {
+		pos = appendByteAddr(dst, pos, ';', 128)
+		n = cstrLenAddr(int(&fnLocNames[(fIdx*MAX_FN_LOCALS+i)*NAME_STRIDE]), NAME_STRIDE)
+		memcpy(dst+pos, int(&fnLocNames[(fIdx*MAX_FN_LOCALS+i)*NAME_STRIDE]), n)
+		pos = pos + n
+	}
+	poke1(dst+pos, 0)
+	pushHistAddr(dst, COL_SYS)
+
+	for i = 0; i < int(fnLineCnt[fIdx]); i = i + 1 {
+		pos = appendByteAddr(dst, 0, '[', 128)
+		pos = appendAplIntAddr(dst, pos, i+1, 128)
+		pos = appendStrAddr(dst, pos, "] ", 128)
+		n = int(fnLineIdx[fIdx*MAX_FN_LINES+i])
+		if n >= 0 {
+			copyCStrAddr(dst+pos, int(&linePool[n*FN_LINE_STRIDE]), 128-pos)
+		}
+		pushHistAddr(dst, COL_SYS)
+	}
+	pos = appendByteAddr(dst, 0, ' ', 128)
+	appendByteAddr(dst, pos, CH_DEL, 128)
+	pushHistAddr(dst, COL_SYS)
+}
+
+func scanIdentWord(addr int, pos int, outName int) int {
+	for peek1(addr+pos) == ' ' {
+		pos = pos + 1
+	}
+	ch := peek1(addr + pos)
+	if !((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) {
+		poke1(outName, 0)
+		return -1
+	}
+	wLen := 0
+	for {
+		ch = peek1(addr + pos)
+		if (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') {
+			if wLen < MAX_NAME_LEN {
+				poke1(outName+wLen, ch)
+				wLen = wLen + 1
+			}
+			pos = pos + 1
+		} else if ch >= 'a' && ch <= 'z' {
+			if wLen < MAX_NAME_LEN {
+				poke1(outName+wLen, ch-32)
+				wLen = wLen + 1
+			}
+			pos = pos + 1
+		} else {
+			break
+		}
+	}
+	poke1(outName+wLen, 0)
+	return pos
+}
+
+func openDelDefinition(addr int) {
+	var hdrBuf [64]byte
+	var locTmp [48]byte
+	var words [48]byte // [0..11]=res, [12..23]=w0, [24..35]=w1, [36..47]=w2
+	var i int
+	var p int
+	var np int
+
+	p = 0
+	for peek1(addr+p) == ' ' {
+		p = p + 1
+	}
+	if peek1(addr+p) != CH_DEL {
+		setAplError("DEFN ERROR")
+		return
+	}
+	p = p + 1
+
+	endLen := cstrLenAddr(addr, 128)
+	for endLen > p && peek1(addr+endLen-1) == ' ' {
+		endLen = endLen - 1
+	}
+	hasCloseDel := 0
+	if endLen > p && peek1(addr+endLen-1) == CH_DEL {
+		hasCloseDel = 1
+		endLen = endLen - 1
+	}
+	hLen := endLen - p
+	if hLen <= 0 || hLen >= 63 {
+		setAplError("DEFN ERROR")
+		return
+	}
+	memcpy(int(&hdrBuf[0]), addr+p, hLen)
+	hdrBuf[hLen] = 0
+
+	locCnt := 0
+	for i = 0; i < hLen; i = i + 1 {
+		if hdrBuf[i] == ';' {
+			hdrBuf[i] = 0
+			p = i + 1
+			for p < hLen {
+				for p < hLen && hdrBuf[p] == ' ' {
+					p = p + 1
+				}
+				if p >= hLen {
+					break
+				}
+				if locCnt >= MAX_FN_LOCALS {
+					setAplError("DEFN ERROR")
+					return
+				}
+				np = scanIdentWord(int(&hdrBuf[0]), p, int(&locTmp[locCnt*NAME_STRIDE]))
+				if np < 0 {
+					setAplError("DEFN ERROR")
+					return
+				}
+				locCnt = locCnt + 1
+				p = np
+				for p < hLen && hdrBuf[p] == ' ' {
+					p = p + 1
+				}
+				if p < hLen {
+					if hdrBuf[p] != ';' {
+						setAplError("DEFN ERROR")
+						return
+					}
+					p = p + 1
+				}
+			}
+			break
+		}
+	}
+
+	words[0] = 0
+	hasRes := 0
+	p = 0
+	hLen = cstrLenAddr(int(&hdrBuf[0]), 64)
+	for i = 0; i < hLen; i = i + 1 {
+		if int(hdrBuf[i]) == CH_LARR {
+			hdrBuf[i] = 0
+			np = scanIdentWord(int(&hdrBuf[0]), 0, int(&words[0]))
+			if np < 0 {
+				setAplError("DEFN ERROR")
+				return
+			}
+			for peek1(int(&hdrBuf[0])+np) == ' ' {
+				np = np + 1
+			}
+			if peek1(int(&hdrBuf[0])+np) != 0 {
+				setAplError("DEFN ERROR")
+				return
+			}
+			hasRes = 1
+			p = i + 1
+			break
+		}
+	}
+
+	wCnt := 0
+	for {
+		for peek1(int(&hdrBuf[0])+p) == ' ' {
+			p = p + 1
+		}
+		if peek1(int(&hdrBuf[0])+p) == 0 {
+			break
+		}
+		if wCnt >= 3 {
+			setAplError("DEFN ERROR")
+			return
+		}
+		np = scanIdentWord(int(&hdrBuf[0]), p, int(&words[(wCnt+1)*NAME_STRIDE]))
+		if np < 0 {
+			setAplError("DEFN ERROR")
+			return
+		}
+		wCnt = wCnt + 1
+		p = np
+	}
+	if wCnt == 0 {
+		setAplError("DEFN ERROR")
+		return
+	}
+
+	if wCnt == 1 && hasRes == 0 && locCnt == 0 {
+		i = findUserFn(int(&words[12]))
+		if i >= 0 {
+			listUserFn(i)
+			if hasCloseDel == 0 {
+				defFnIdx = i
+				defLineNum = int(fnLineCnt[i]) + 1
+				if defLineNum > MAX_FN_LINES {
+					defLineNum = MAX_FN_LINES
+				}
+			}
+			return
+		}
+	}
+
+	p = int(&words[12])
+	if wCnt == 3 {
+		p = int(&words[24])
+	}
+	i = findSym(p)
+	if i >= 0 && symVal[i] >= 0 {
+		setAplError("DEFN ERROR")
+		return
+	}
+
+	fIdx := findUserFn(p)
+	if fIdx >= 0 {
+		for i = 0; i < MAX_FN_LINES; i = i + 1 {
+			np = int(fnLineIdx[fIdx*MAX_FN_LINES+i])
+			if np >= 0 && np < LINE_POOL_CAP {
+				linePoolUsed[np] = 0
+			}
+			fnLineIdx[fIdx*MAX_FN_LINES+i] = -1
+		}
+		fnLineCnt[fIdx] = 0
+	} else {
+		for i = 0; i < MAX_USER_FNS; i = i + 1 {
+			if fnUsed[i] == 0 {
+				fIdx = i
+				break
+			}
+		}
+		if fIdx < 0 {
+			setAplError("WS FULL")
+			return
+		}
+	}
+
+	fnUsed[fIdx] = 1
+	fnArity[fIdx] = byte(wCnt - 1)
+	fnHasRes[fIdx] = byte(hasRes)
+	fnLocCnt[fIdx] = byte(locCnt)
+	fnLineCnt[fIdx] = 0
+	copyCStrAddr(int(&fnName[fIdx*NAME_STRIDE]), p, NAME_STRIDE)
+	copyCStrAddr(int(&fnRes[fIdx*NAME_STRIDE]), int(&words[0]), NAME_STRIDE)
+	poke1(int(&fnLhs[fIdx*NAME_STRIDE]), 0)
+	poke1(int(&fnRhs[fIdx*NAME_STRIDE]), 0)
+	if wCnt == 2 {
+		copyCStrAddr(int(&fnRhs[fIdx*NAME_STRIDE]), int(&words[24]), NAME_STRIDE)
+	} else if wCnt == 3 {
+		copyCStrAddr(int(&fnLhs[fIdx*NAME_STRIDE]), int(&words[12]), NAME_STRIDE)
+		copyCStrAddr(int(&fnRhs[fIdx*NAME_STRIDE]), int(&words[36]), NAME_STRIDE)
+	}
+	for i = 0; i < locCnt; i = i + 1 {
+		copyCStrAddr(int(&fnLocNames[(fIdx*MAX_FN_LOCALS+i)*NAME_STRIDE]), int(&locTmp[i*NAME_STRIDE]), NAME_STRIDE)
+	}
+	if hasCloseDel != 0 {
+		defFnIdx = -1
+	} else {
+		defFnIdx = fIdx
+		defLineNum = 1
+	}
+}
+
+func handleDelEditorLine(addr int) {
+	var bodyTmp [56]byte
+	pos := appendByteAddr(int(&scratchLine[0]), 0, '[', 128)
+	pos = appendAplIntAddr(int(&scratchLine[0]), pos, defLineNum, 128)
+	pos = appendStrAddr(int(&scratchLine[0]), pos, "] ", 128)
+	copyCStrAddr(int(&scratchLine[0])+pos, addr, 128-pos)
+	pushHistAddr(int(&scratchLine[0]), COL_INPUT)
+
+	p := 0
+	for peek1(addr+p) == ' ' {
+		p = p + 1
+	}
+	if peek1(addr+p) == CH_DEL {
+		defFnIdx = -1
+		return
+	}
+
+	targetLine := defLineNum
+	if peek1(addr+p) == '[' {
+		q := p + 1
+		num := 0
+		for peek1(addr+q) >= '0' && peek1(addr+q) <= '9' {
+			num = num*10 + (peek1(addr+q) - '0')
+			q = q + 1
+		}
+		if q > p+1 && peek1(addr+q) == ']' {
+			p = q + 1
+			for peek1(addr+p) == ' ' {
+				p = p + 1
+			}
+			if num == 0 {
+				listUserFn(defFnIdx)
+				return
+			}
+			if num < 1 || num > MAX_FN_LINES {
+				pushHistStr("DEFN ERROR", COL_ERR)
+				return
+			}
+			targetLine = num
+			if peek1(addr+p) == 0 {
+				defLineNum = targetLine
+				return
+			}
+		}
+	}
+
+	endPos := cstrLenAddr(addr, 64)
+	for endPos > p && peek1(addr+endPos-1) == ' ' {
+		endPos = endPos - 1
+	}
+	closeAfter := 0
+	if endPos > p && peek1(addr+endPos-1) == CH_DEL {
+		closeAfter = 1
+		endPos = endPos - 1
+		for endPos > p && peek1(addr+endPos-1) == ' ' {
+			endPos = endPos - 1
+		}
+	}
+
+	pos = endPos - p
+	if pos > FN_LINE_STRIDE-1 {
+		pos = FN_LINE_STRIDE - 1
+	}
+	if pos > 0 {
+		memcpy(int(&bodyTmp[0]), addr+p, pos)
+	}
+	bodyTmp[pos] = 0
+
+	aplErr = 0
+	if setFnLineText(defFnIdx, targetLine, int(&bodyTmp[0])) == 0 {
+		pushHistAddr(int(&aplErrMsg[0]), COL_ERR)
+		return
+	}
+	if closeAfter != 0 {
+		defFnIdx = -1
+	} else {
+		defLineNum = targetLine + 1
+		if defLineNum > MAX_FN_LINES {
+			defLineNum = MAX_FN_LINES
+		}
+	}
+}
+
+// ============================================================================
+// Tokenizer & Right-to-Left AST Parser
+// ============================================================================
+
+func byteToPrimOp(ch int) int {
+	if ch == '+' {
+		return OP_ADD
+	}
+	if ch == '-' {
+		return OP_SUB
+	}
+	if ch == CH_TIMES {
+		return OP_MUL
+	}
+	if ch == CH_DIV {
+		return OP_DIV
+	}
+	if ch == CH_STILE {
+		return OP_RES
+	}
+	if ch == '*' {
+		return OP_POW
+	}
+	if ch == '=' {
+		return OP_EQ
+	}
+	if ch == CH_NE {
+		return OP_NE
+	}
+	if ch == '<' {
+		return OP_LT
+	}
+	if ch == CH_LE {
+		return OP_LE
+	}
+	if ch == '>' {
+		return OP_GT
+	}
+	if ch == CH_GE {
+		return OP_GE
+	}
+	if ch == CH_RHO {
+		return OP_RHO
+	}
+	if ch == CH_IOTA {
+		return OP_IOTA
+	}
+	if ch == ',' {
+		return OP_COMMA
+	}
+	return OP_NONE
+}
+
+func tokenizeLine(addr int) int {
+	tokCnt = 0
+	p := 0
+	var numBuf [64]int
+	var idTmp [12]byte
+	var ch int
+	var q int
+	var k int
+	var neg int
+	var acc uint
+
+	for {
+		for peek1(addr+p) == ' ' || peek1(addr+p) == '\t' {
+			p = p + 1
+		}
+		ch = peek1(addr + p)
+		if ch == 0 || ch == CH_LAMP {
+			break
+		}
+		if tokCnt >= MAX_TOKS {
+			setAplError("SYNTAX ERROR")
+			return 0
+		}
+
+		if (ch >= '0' && ch <= '9') || (ch == CH_HBAR && peek1(addr+p+1) >= '0' && peek1(addr+p+1) <= '9') {
+			k = 0
+			for {
+				neg = 0
+				if peek1(addr+p) == CH_HBAR {
+					neg = 1
+					p = p + 1
+				}
+				acc = 0
+				for peek1(addr+p) >= '0' && peek1(addr+p) <= '9' {
+					acc = acc*10 + uint(peek1(addr+p)-'0')
+					p = p + 1
+				}
+				if k >= 64 {
+					setAplError("WS FULL")
+					return 0
+				}
+				if neg != 0 {
+					numBuf[k] = -int(acc)
+				} else {
+					numBuf[k] = int(acc)
+				}
+				k = k + 1
+				q = p
+				for peek1(addr+q) == ' ' || peek1(addr+q) == '\t' {
+					q = q + 1
+				}
+				ch = peek1(addr + q)
+				if (ch >= '0' && ch <= '9') || (ch == CH_HBAR && peek1(addr+q+1) >= '0' && peek1(addr+q+1) <= '9') {
+					p = q
+				} else {
+					break
+				}
+			}
+			if k == 1 {
+				q = allocScalar(numBuf[0])
+			} else {
+				q = allocVec(k)
+				if q >= 0 {
+					for neg = 0; neg < k; neg = neg + 1 {
+						valPool[valOff[q]+neg] = numBuf[neg]
+					}
+				}
+			}
+			if q < 0 {
+				return 0
+			}
+			tokKind[tokCnt] = TK_VAL
+			tokAux[tokCnt] = q
+			tokCnt = tokCnt + 1
+		} else if ch == CH_HBAR {
+			setAplError("SYNTAX ERROR")
+			return 0
+		} else if (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') {
+			p = scanIdentWord(addr, p, int(&idTmp[0]))
+			if p < 0 {
+				setAplError("SYNTAX ERROR")
+				return 0
+			}
+			q = findUserFn(int(&idTmp[0]))
+			if q >= 0 {
+				tokKind[tokCnt] = byte(TK_USER_NILADIC + int(fnArity[q]))
+				tokAux[tokCnt] = q
+			} else {
+				q = internSym(int(&idTmp[0]))
+				if q < 0 {
+					return 0
+				}
+				tokKind[tokCnt] = TK_IDENT
+				tokAux[tokCnt] = q
+			}
+			tokCnt = tokCnt + 1
+		} else if ch == CH_LARR || ch == CH_RARR || ch == '(' || ch == ')' || ch == '[' || ch == ']' || ch == ';' {
+			if ch == CH_LARR {
+				tokKind[tokCnt] = TK_ASSIGN
+			} else if ch == CH_RARR {
+				tokKind[tokCnt] = TK_BRANCH
+			} else if ch == '(' {
+				tokKind[tokCnt] = TK_LPAREN
+			} else if ch == ')' {
+				tokKind[tokCnt] = TK_RPAREN
+			} else if ch == '[' {
+				tokKind[tokCnt] = TK_LBRACK
+			} else if ch == ']' {
+				tokKind[tokCnt] = TK_RBRACK
+			} else {
+				tokKind[tokCnt] = TK_SEMI
+			}
+			tokCnt = tokCnt + 1
+			p = p + 1
+		} else if ch == CH_JOT {
+			q = byteToPrimOp(peek1(addr + p + 2))
+			if peek1(addr+p+1) != '.' || q < OP_ADD || q > OP_GE {
+				setAplError("SYNTAX ERROR")
+				return 0
+			}
+			tokKind[tokCnt] = TK_OUTER
+			tokOp[tokCnt] = byte(q)
+			tokCnt = tokCnt + 1
+			p = p + 3
+		} else if ch == '/' || ch == '\\' {
+			tokKind[tokCnt] = TK_PRIM
+			if ch == '/' {
+				tokOp[tokCnt] = OP_SLASH
+			} else {
+				tokOp[tokCnt] = OP_BSLASH
+			}
+			tokCnt = tokCnt + 1
+			p = p + 1
+		} else {
+			q = byteToPrimOp(ch)
+			if q == OP_NONE {
+				setAplError("SYNTAX ERROR")
+				return 0
+			}
+			k = peek1(addr + p + 1)
+			if q >= OP_ADD && q <= OP_GE && (k == '/' || k == '\\') {
+				if k == '/' {
+					tokKind[tokCnt] = TK_REDUCE
+				} else {
+					tokKind[tokCnt] = TK_SCAN
+				}
+				tokOp[tokCnt] = byte(q)
+				tokCnt = tokCnt + 1
+				p = p + 2
+			} else if q >= OP_ADD && q <= OP_GE && k == '.' {
+				neg = byteToPrimOp(peek1(addr + p + 2))
+				if neg < OP_ADD || neg > OP_GE {
+					setAplError("SYNTAX ERROR")
+					return 0
+				}
+				tokKind[tokCnt] = TK_INNER
+				tokOp[tokCnt] = byte(q)
+				tokOp2[tokCnt] = byte(neg)
+				tokCnt = tokCnt + 1
+				p = p + 3
+			} else {
+				tokKind[tokCnt] = TK_PRIM
+				tokOp[tokCnt] = byte(q)
+				tokCnt = tokCnt + 1
+				p = p + 1
+			}
+		}
+	}
+	return 1
+}
+
+func allocAstNode(kind int, op int, op2 int, a int, b int, axis int) int {
+	if nodeCnt >= MAX_NODES {
+		setAplError("WS FULL")
+		return -1
+	}
+	idx := nodeCnt
+	nodeKind[idx] = byte(kind)
+	nodeOp[idx] = byte(op)
+	nodeOp2[idx] = byte(op2)
+	nodeA[idx] = a
+	nodeB[idx] = b
+	nodeAxis[idx] = axis
+	nodeCnt = nodeCnt + 1
+	return idx
+}
+
+func findMatchingClose(lo int, hi int, openTk int, closeTk int) int {
+	depth := 0
+	var i int
+	for i = lo; i < hi; i = i + 1 {
+		if int(tokKind[i]) == openTk {
+			depth = depth + 1
+		} else if int(tokKind[i]) == closeTk {
+			depth = depth - 1
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func parseExprTokens(lo int, hi int) int {
+	if lo >= hi {
+		setAplError("SYNTAX ERROR")
+		return -1
+	}
+	if int(tokKind[lo]) == TK_BRANCH {
+		if lo+1 == hi {
+			return allocAstNode(ND_BRANCH, 0, 0, -1, -1, -1)
+		}
+		lo = parseExprTokens(lo+1, hi)
+		if lo < 0 {
+			return -1
+		}
+		return allocAstNode(ND_BRANCH, 0, 0, lo, -1, -1)
+	}
+
+	var itemLhs [32]int16
+	var itemTok [32]int16
+	var itemAxis [32]int16
+	var tempSubs [4]int16
+	itemCnt := 0
+	pos := lo
+	curAtom := -1
+	var tk int
+	var closeP int
+	var sN int
+	var segStart int
+	var scanP int
+	var depth int
+	var k int
+
+	for pos < hi {
+		tk = int(tokKind[pos])
+		if curAtom < 0 && (tk == TK_VAL || tk == TK_IDENT || tk == TK_USER_NILADIC || tk == TK_LPAREN) {
+			if tk == TK_VAL {
+				curAtom = allocAstNode(ND_VAL, 0, 0, tokAux[pos], -1, -1)
+				tokKind[pos] = TK_EOF
+				pos = pos + 1
+			} else if tk == TK_IDENT {
+				curAtom = allocAstNode(ND_VAR, 0, 0, tokAux[pos], -1, -1)
+				pos = pos + 1
+			} else if tk == TK_USER_NILADIC {
+				curAtom = allocAstNode(ND_USER_CALL, 0, 0, tokAux[pos], -1, -1)
+				pos = pos + 1
+			} else {
+				closeP = findMatchingClose(pos, hi, TK_LPAREN, TK_RPAREN)
+				if closeP < 0 {
+					setAplError("SYNTAX ERROR")
+					return -1
+				}
+				curAtom = parseExprTokens(pos+1, closeP)
+				pos = closeP + 1
+			}
+			if curAtom < 0 {
+				return -1
+			}
+
+			for pos < hi && int(tokKind[pos]) == TK_LBRACK {
+				closeP = findMatchingClose(pos, hi, TK_LBRACK, TK_RBRACK)
+				if closeP < 0 {
+					setAplError("SYNTAX ERROR")
+					return -1
+				}
+				sN = 0
+				segStart = pos + 1
+				depth = 0
+				for scanP = pos + 1; scanP <= closeP; scanP = scanP + 1 {
+					k = 0
+					if scanP == closeP {
+						k = 1
+					} else {
+						tk = int(tokKind[scanP])
+						if tk == TK_LPAREN || tk == TK_LBRACK {
+							depth = depth + 1
+						} else if tk == TK_RPAREN || tk == TK_RBRACK {
+							depth = depth - 1
+						} else if tk == TK_SEMI && depth == 0 {
+							k = 1
+						}
+					}
+					if k != 0 {
+						if sN >= MAX_RANK {
+							setAplError("RANK ERROR")
+							return -1
+						}
+						if segStart == scanP {
+							tempSubs[sN] = -1
+						} else {
+							k = parseExprTokens(segStart, scanP)
+							if k < 0 {
+								return -1
+							}
+							tempSubs[sN] = k
+						}
+						sN = sN + 1
+						segStart = scanP + 1
+					}
+				}
+				if subCnt+sN > MAX_SUBS {
+					setAplError("WS FULL")
+					return -1
+				}
+				segStart = subCnt
+				for k = 0; k < sN; k = k + 1 {
+					subList[subCnt] = tempSubs[k]
+					subCnt = subCnt + 1
+				}
+				curAtom = allocAstNode(ND_SUB, sN, 0, curAtom, segStart, -1)
+				if curAtom < 0 {
+					return -1
+				}
+				pos = closeP + 1
+			}
+		} else {
+			if itemCnt >= 32 {
+				setAplError("SYNTAX ERROR")
+				return -1
+			}
+			segStart = pos // opTok
+			scanP = -1     // axisNode
+			pos = pos + 1
+
+			k = 0
+			if tk == TK_REDUCE || tk == TK_SCAN {
+				k = 1
+			} else if tk == TK_PRIM {
+				depth = int(tokOp[segStart])
+				if depth == OP_SLASH || depth == OP_BSLASH || depth == OP_COMMA {
+					k = 1
+				}
+			}
+			if k != 0 && pos < hi && int(tokKind[pos]) == TK_LBRACK {
+				closeP = findMatchingClose(pos, hi, TK_LBRACK, TK_RBRACK)
+				if closeP < 0 {
+					setAplError("SYNTAX ERROR")
+					return -1
+				}
+				scanP = parseExprTokens(pos+1, closeP)
+				if scanP < 0 {
+					return -1
+				}
+				pos = closeP + 1
+			}
+
+			if tk == TK_ASSIGN {
+				if curAtom < 0 {
+					setAplError("SYNTAX ERROR")
+					return -1
+				}
+				k = int(nodeKind[curAtom])
+				if k != ND_VAR && !(k == ND_SUB && int(nodeKind[nodeA[curAtom]]) == ND_VAR) {
+					setAplError("SYNTAX ERROR")
+					return -1
+				}
+			} else if tk == TK_REDUCE || tk == TK_SCAN || tk == TK_USER_MONADIC {
+				if curAtom >= 0 {
+					setAplError("SYNTAX ERROR")
+					return -1
+				}
+			} else if tk == TK_OUTER || tk == TK_INNER || tk == TK_USER_DYADIC {
+				if curAtom < 0 {
+					setAplError("SYNTAX ERROR")
+					return -1
+				}
+			} else if tk == TK_PRIM {
+				depth = int(tokOp[segStart])
+				if depth == OP_SLASH || depth == OP_BSLASH || (depth >= OP_EQ && depth <= OP_GE) || depth == OP_POW {
+					if curAtom < 0 {
+						setAplError("SYNTAX ERROR")
+						return -1
+					}
+				}
+			} else {
+				setAplError("SYNTAX ERROR")
+				return -1
+			}
+
+			itemLhs[itemCnt] = curAtom
+			itemTok[itemCnt] = segStart
+			itemAxis[itemCnt] = scanP
+			itemCnt = itemCnt + 1
+			curAtom = -1
+		}
+	}
+
+	if curAtom < 0 {
+		setAplError("SYNTAX ERROR")
+		return -1
+	}
+
+	for k = itemCnt - 1; k >= 0; k = k - 1 {
+		segStart = int(itemLhs[k])
+		closeP = int(itemTok[k])
+		scanP = int(itemAxis[k])
+		tk = int(tokKind[closeP])
+		depth = int(tokOp[closeP])
+
+		if tk == TK_ASSIGN {
+			if int(nodeKind[segStart]) == ND_VAR {
+				curAtom = allocAstNode(ND_ASSIGN, 0, 0, int(nodeA[segStart]), curAtom, -1)
+			} else {
+				curAtom = allocAstNode(ND_SUB_ASSIGN, int(nodeOp[segStart]), 0, int(nodeA[nodeA[segStart]]), int(nodeB[segStart]), curAtom)
+			}
+		} else if tk == TK_REDUCE {
+			curAtom = allocAstNode(ND_REDUCE, depth, 0, curAtom, -1, scanP)
+		} else if tk == TK_SCAN {
+			curAtom = allocAstNode(ND_SCAN, depth, 0, curAtom, -1, scanP)
+		} else if tk == TK_OUTER {
+			curAtom = allocAstNode(ND_OUTER, depth, 0, segStart, curAtom, -1)
+		} else if tk == TK_INNER {
+			curAtom = allocAstNode(ND_INNER, depth, int(tokOp2[closeP]), segStart, curAtom, -1)
+		} else if tk == TK_USER_MONADIC {
+			curAtom = allocAstNode(ND_USER_CALL, 1, 0, tokAux[closeP], -1, curAtom)
+		} else if tk == TK_USER_DYADIC {
+			curAtom = allocAstNode(ND_USER_CALL, 2, 0, tokAux[closeP], segStart, curAtom)
+		} else if segStart < 0 {
+			curAtom = allocAstNode(ND_MONAD, depth, 0, curAtom, -1, scanP)
+		} else {
+			curAtom = allocAstNode(ND_DYAD, depth, 0, segStart, curAtom, scanP)
+		}
+		if curAtom < 0 {
+			return -1
+		}
+	}
+	return curAtom
+}
+
+// ============================================================================
+// Iterative Work-Stack APL Evaluator & Dynamic Call-Frame Execution
+// ============================================================================
+
+func pushWorkItem(kind int, a int, b int, c int) {
+	if workSP >= MAX_WORK {
+		setAplError("WS FULL")
+		return
+	}
+	workKind[workSP] = byte(kind)
+	workA[workSP] = a
+	workB[workSP] = b
+	workC[workSP] = c
+	workSP = workSP + 1
+}
+
+func popEvalNonVoid() int {
+	if evalSP <= 0 {
+		setAplError("SYNTAX ERROR")
+		return -1
+	}
+	evalSP = evalSP - 1
+	v := evalStack[evalSP]
+	if v == VAL_VOID || v < 0 {
+		setAplError("VALUE ERROR")
+		return -1
+	}
+	return v
+}
+
+func popScalarAxis() int {
+	aid := popEvalNonVoid()
+	if aid < 0 {
+		return -1
+	}
+	if int(valRank[aid]) > 1 || valLen[aid] != 1 {
+		setAplError("RANK ERROR")
+		return -1
+	}
+	if valPool[valOff[aid]] < 0 {
+		setAplError("INDEX ERROR")
+		return -1
+	}
+	return valPool[valOff[aid]]
+}
+
+func shadowBindLocal(nameAddr int, initVal int) int {
+	if peek1(nameAddr) == 0 {
+		return -1
+	}
+	sym := internSym(nameAddr)
+	if sym < 0 {
+		return -1
+	}
+	if shadowSP >= MAX_SHADOWS {
+		setAplError("WS FULL")
+		return -1
+	}
+	shadowSym[shadowSP] = sym
+	shadowVal[shadowSP] = symVal[sym]
+	shadowSP = shadowSP + 1
+	symVal[sym] = initVal
+	return sym
+}
+
+func enterUserFnCall(fIdx int, arity int) {
+	lhsVal := -1
+	rhsVal := -1
+	if arity == 2 {
+		lhsVal = popEvalNonVoid()
+		if aplErr == 0 {
+			rhsVal = popEvalNonVoid()
+		}
+	} else if arity == 1 {
+		rhsVal = popEvalNonVoid()
+	}
+	if aplErr != 0 {
+		return
+	}
+	if callSP >= MAX_CALLS {
+		setAplError("WS FULL")
+		return
+	}
+
+	gcPin0 = lhsVal
+	gcPin1 = rhsVal
+	if lhsVal >= 0 {
+		lhsVal = cloneVal(lhsVal)
+	}
+	if rhsVal >= 0 && aplErr == 0 {
+		rhsVal = cloneVal(rhsVal)
+	}
+	gcPin0 = -1
+	gcPin1 = -1
+	if aplErr != 0 {
+		return
+	}
+
+	shBase := shadowSP
+	resSym := -1
+	if fnHasRes[fIdx] != 0 {
+		resSym = shadowBindLocal(int(&fnRes[fIdx*NAME_STRIDE]), -1)
+	}
+	if arity == 2 && aplErr == 0 {
+		shadowBindLocal(int(&fnLhs[fIdx*NAME_STRIDE]), lhsVal)
+	}
+	if arity >= 1 && aplErr == 0 {
+		shadowBindLocal(int(&fnRhs[fIdx*NAME_STRIDE]), rhsVal)
+	}
+	var i int
+	for i = 0; i < int(fnLocCnt[fIdx]) && aplErr == 0; i = i + 1 {
+		shadowBindLocal(int(&fnLocNames[(fIdx*MAX_FN_LOCALS+i)*NAME_STRIDE]), -1)
+	}
+	if aplErr != 0 {
+		return
+	}
+
+	callFn[callSP] = fIdx
+	callPC[callSP] = 1
+	callShadBase[callSP] = shBase
+	callShadCnt[callSP] = shadowSP - shBase
+	callResSym[callSP] = resSym
+	callSP = callSP + 1
+	pushWorkItem(W_STEP_USER_FN, 0, 0, 0)
+}
+
+func runWorkLoop() {
+	steps := 0
+	var wk int
+	var wa int
+	var wb int
+	var wc int
+	var xv int
+	var yv int
+	var ax int
+	var i int
+
+	for workSP > 0 && aplErr == 0 {
+		steps = steps + 1
+		if (steps & 16383) == 0 {
+			clicked, tx, ty := os_read_click()
+			if clicked {
+				lastClickMs = os_millis()
+				if ty < TOP_H && tx >= 232 && tx < 276 {
+					setAplError("INTERRUPT")
+					break
+				}
+			}
+			os_yield()
+		}
+
+		workSP = workSP - 1
+		wk = int(workKind[workSP])
+		wa = int(workA[workSP])
+		wb = int(workB[workSP])
+		wc = int(workC[workSP])
+
+		if wk == W_EVAL_NODE {
+			xv = int(nodeKind[wa])
+			yv = int(nodeOp[wa])
+			ax = int(nodeAxis[wa])
+
+			if xv == ND_VAL {
+				if evalSP >= MAX_EVAL {
+					setAplError("WS FULL")
+				} else {
+					evalStack[evalSP] = int(nodeA[wa])
+					evalSP = evalSP + 1
+				}
+			} else if xv == ND_VAR {
+				i = int(nodeA[wa])
+				if i < 0 || symUsed[i] == 0 || symVal[i] < 0 {
+					setAplError("VALUE ERROR")
+				} else if evalSP >= MAX_EVAL {
+					setAplError("WS FULL")
+				} else {
+					evalStack[evalSP] = symVal[i]
+					evalSP = evalSP + 1
+				}
+			} else if xv == ND_MONAD {
+				pushWorkItem(W_DO_MONAD, yv, 0, 0)
+				pushWorkItem(W_EVAL_NODE, int(nodeA[wa]), 0, 0)
+			} else if xv == ND_DYAD {
+				i = 0
+				if ax >= 0 {
+					i = 1
+				}
+				pushWorkItem(W_DO_DYAD, yv, i, 0)
+				pushWorkItem(W_EVAL_NODE, int(nodeA[wa]), 0, 0)
+				if i != 0 {
+					pushWorkItem(W_EVAL_NODE, ax, 0, 0)
+				}
+				pushWorkItem(W_EVAL_NODE, int(nodeB[wa]), 0, 0)
+			} else if xv == ND_REDUCE || xv == ND_SCAN {
+				i = 0
+				if ax >= 0 {
+					i = 1
+				}
+				if xv == ND_REDUCE {
+					pushWorkItem(W_DO_REDUCE, yv, i, 0)
+				} else {
+					pushWorkItem(W_DO_SCAN, yv, i, 0)
+				}
+				if i != 0 {
+					pushWorkItem(W_EVAL_NODE, ax, 0, 0)
+				}
+				pushWorkItem(W_EVAL_NODE, int(nodeA[wa]), 0, 0)
+			} else if xv == ND_OUTER {
+				pushWorkItem(W_DO_OUTER, yv, 0, 0)
+				pushWorkItem(W_EVAL_NODE, int(nodeA[wa]), 0, 0)
+				pushWorkItem(W_EVAL_NODE, int(nodeB[wa]), 0, 0)
+			} else if xv == ND_INNER {
+				pushWorkItem(W_DO_INNER, yv, int(nodeOp2[wa]), 0)
+				pushWorkItem(W_EVAL_NODE, int(nodeA[wa]), 0, 0)
+				pushWorkItem(W_EVAL_NODE, int(nodeB[wa]), 0, 0)
+			} else if xv == ND_ASSIGN {
+				pushWorkItem(W_DO_ASSIGN, int(nodeA[wa]), 0, 0)
+				pushWorkItem(W_EVAL_NODE, int(nodeB[wa]), 0, 0)
+			} else if xv == ND_SUB {
+				wb = int(nodeB[wa])
+				pushWorkItem(W_DO_SUB, wb, yv, 0)
+				pushWorkItem(W_EVAL_NODE, int(nodeA[wa]), 0, 0)
+				for i = 0; i < yv; i = i + 1 {
+					if subList[wb+i] >= 0 {
+						pushWorkItem(W_EVAL_NODE, int(subList[wb+i]), 0, 0)
+					}
+				}
+			} else if xv == ND_SUB_ASSIGN {
+				wb = int(nodeB[wa])
+				pushWorkItem(W_DO_SUB_ASSIGN, int(nodeA[wa]), wb, yv)
+				for i = 0; i < yv; i = i + 1 {
+					if subList[wb+i] >= 0 {
+						pushWorkItem(W_EVAL_NODE, int(subList[wb+i]), 0, 0)
+					}
+				}
+				pushWorkItem(W_EVAL_NODE, ax, 0, 0)
+			} else if xv == ND_USER_CALL {
+				pushWorkItem(W_DO_USER_CALL, int(nodeA[wa]), yv, 0)
+				if yv == 2 {
+					pushWorkItem(W_EVAL_NODE, int(nodeB[wa]), 0, 0)
+					pushWorkItem(W_EVAL_NODE, ax, 0, 0)
+				} else if yv == 1 {
+					pushWorkItem(W_EVAL_NODE, ax, 0, 0)
+				}
+			} else if xv == ND_BRANCH {
+				if int(nodeA[wa]) < 0 {
+					pushWorkItem(W_DO_BRANCH, 0, 0, 0)
+				} else {
+					pushWorkItem(W_DO_BRANCH, 1, 0, 0)
+					pushWorkItem(W_EVAL_NODE, int(nodeA[wa]), 0, 0)
+				}
+			}
+		} else if wk == W_DO_MONAD {
+			yv = popEvalNonVoid()
+			if aplErr == 0 {
+				xv = applyMonadicPrim(wa, yv)
+				if aplErr == 0 {
+					evalStack[evalSP] = xv
+					evalSP = evalSP + 1
+				}
+			}
+		} else if wk == W_DO_DYAD {
+			xv = popEvalNonVoid()
+			ax = -1
+			if aplErr == 0 && wb != 0 {
+				ax = popScalarAxis()
+			}
+			if aplErr == 0 {
+				yv = popEvalNonVoid()
+			}
+			if aplErr == 0 {
+				xv = applyDyadicPrim(wa, xv, yv, ax)
+				if aplErr == 0 {
+					evalStack[evalSP] = xv
+					evalSP = evalSP + 1
+				}
+			}
+		} else if wk == W_DO_REDUCE || wk == W_DO_SCAN {
+			ax = -1
+			if wb != 0 {
+				ax = popScalarAxis()
+			}
+			if aplErr == 0 {
+				yv = popEvalNonVoid()
+			}
+			if aplErr == 0 {
+				i = 0
+				if wk == W_DO_SCAN {
+					i = 1
+				}
+				xv = applyReduceOrScan(wa, yv, ax, i)
+				if aplErr == 0 {
+					evalStack[evalSP] = xv
+					evalSP = evalSP + 1
+				}
+			}
+		} else if wk == W_DO_OUTER || wk == W_DO_INNER {
+			xv = popEvalNonVoid()
+			if aplErr == 0 {
+				yv = popEvalNonVoid()
+			}
+			if aplErr == 0 {
+				if wk == W_DO_OUTER {
+					xv = applyDyadicPrim(100+wa, xv, yv, -1)
+				} else {
+					xv = applyDyadicPrim(200+wa, xv, yv, wb)
+				}
+				if aplErr == 0 {
+					evalStack[evalSP] = xv
+					evalSP = evalSP + 1
+				}
+			}
+		} else if wk == W_DO_ASSIGN {
+			yv = popEvalNonVoid()
+			if aplErr == 0 {
+				ax = 0
+				for i = 0; i < MAX_SYMS; i = i + 1 {
+					if symUsed[i] != 0 && i != wa && symVal[i] == yv {
+						ax = 1
+						break
+					}
+				}
+				for i = 0; i < shadowSP && ax == 0; i = i + 1 {
+					if int(shadowVal[i]) == yv {
+						ax = 1
+					}
+				}
+				xv = yv
+				if ax != 0 {
+					xv = cloneVal(yv)
+				}
+				if aplErr == 0 {
+					symVal[wa] = xv
+					evalStack[evalSP] = xv
+					evalSP = evalSP + 1
+				}
+			}
+		} else if wk == W_DO_SUB {
+			xv = popEvalNonVoid()
+			for i = 0; i < wb && aplErr == 0; i = i + 1 {
+				if subList[wa+i] >= 0 {
+					gSh[12+i] = popEvalNonVoid()
+				} else {
+					gSh[12+i] = -1
+				}
+			}
+			if aplErr == 0 {
+				xv = evalSubscriptOp(0, xv, wb, -1)
+				if aplErr == 0 {
+					evalStack[evalSP] = xv
+					evalSP = evalSP + 1
+				}
+			}
+		} else if wk == W_DO_SUB_ASSIGN {
+			for i = 0; i < wc && aplErr == 0; i = i + 1 {
+				if subList[wb+i] >= 0 {
+					gSh[12+i] = popEvalNonVoid()
+				} else {
+					gSh[12+i] = -1
+				}
+			}
+			if aplErr == 0 {
+				yv = popEvalNonVoid()
+			}
+			if aplErr == 0 {
+				xv = evalSubscriptOp(1, wa, wc, yv)
+				if aplErr == 0 {
+					evalStack[evalSP] = xv
+					evalSP = evalSP + 1
+				}
+			}
+		} else if wk == W_DO_USER_CALL {
+			enterUserFnCall(wa, wb)
+		} else if wk == W_DO_BRANCH {
+			if callSP <= 0 {
+				if wa != 0 {
+					popEvalNonVoid()
+				}
+			} else {
+				xv = callSP - 1
+				if wa == 0 {
+					callPC[xv] = 0
+				} else {
+					yv = popEvalNonVoid()
+					if aplErr == 0 && valLen[yv] > 0 {
+						callPC[xv] = valPool[valOff[yv]]
+					}
+				}
+			}
+			if aplErr == 0 {
+				evalStack[evalSP] = VAL_VOID
+				evalSP = evalSP + 1
+			}
+		} else if wk == W_STEP_USER_FN {
+			if callSP > 0 {
+				xv = callSP - 1 // cf
+				yv = int(callFn[xv])
+				ax = int(callPC[xv])
+				if ax < 1 || ax > int(fnLineCnt[yv]) {
+					wb = VAL_VOID
+					if fnHasRes[yv] != 0 {
+						wc = int(callResSym[xv])
+						if wc < 0 || symVal[wc] < 0 {
+							setAplError("VALUE ERROR")
+						} else {
+							wb = cloneVal(symVal[wc])
+						}
+					}
+					for i = int(callShadCnt[xv]) - 1; i >= 0; i = i - 1 {
+						wc = int(callShadBase[xv]) + i
+						symVal[int(shadowSym[wc])] = int(shadowVal[wc])
+					}
+					shadowSP = int(callShadBase[xv])
+					callSP = callSP - 1
+					if aplErr == 0 {
+						evalStack[evalSP] = wb
+						evalSP = evalSP + 1
+					}
+				} else {
+					callPC[xv] = ax + 1
+					i = int(fnLineIdx[yv*MAX_FN_LINES+(ax-1)])
+					if i < 0 || peek1(int(&linePool[i*FN_LINE_STRIDE])) == 0 {
+						pushWorkItem(W_STEP_USER_FN, 0, 0, 0)
+					} else {
+						wb = nodeCnt
+						wc = subCnt
+						if tokenizeLine(int(&linePool[i*FN_LINE_STRIDE])) != 0 {
+							if tokCnt == 0 {
+								pushWorkItem(W_STEP_USER_FN, 0, 0, 0)
+							} else {
+								xv = parseExprTokens(0, tokCnt)
+								tokCnt = 0
+								if aplErr == 0 && xv >= 0 {
+									yv = 1
+									if nodeKind[xv] == ND_ASSIGN || nodeKind[xv] == ND_SUB_ASSIGN || nodeKind[xv] == ND_BRANCH {
+										yv = 0
+									}
+									pushWorkItem(W_STEP_USER_FN, 0, 0, 0)
+									pushWorkItem(W_AFTER_FN_LINE, wb, wc, yv)
+									pushWorkItem(W_EVAL_NODE, xv, 0, 0)
+								}
+							}
+						}
+					}
+				}
+			}
+		} else if wk == W_AFTER_FN_LINE {
+			if evalSP > 0 {
+				evalSP = evalSP - 1
+				yv = evalStack[evalSP]
+				if wc != 0 && yv != VAL_VOID && yv >= 0 {
+					printAplValue(yv)
+				}
+			}
+			nodeCnt = wa
+			subCnt = wb
+		}
+	}
+
+	if aplErr != 0 {
+		for callSP > 0 {
+			callSP = callSP - 1
+			for i = int(callShadCnt[callSP]) - 1; i >= 0; i = i - 1 {
+				wc = int(callShadBase[callSP]) + i
+				symVal[int(shadowSym[wc])] = int(shadowVal[wc])
+			}
+			shadowSP = int(callShadBase[callSP])
+		}
+		workSP = 0
+		evalSP = 0
+		nodeCnt = 0
+		subCnt = 0
+		tokCnt = 0
+	}
+}
+
+// ============================================================================
+// Workspace Persistence: )DIR, )SAVE WS, )LOAD WS, )CLEAR, )VARS, )FNS, )ERASE
+// ============================================================================
+
+func resolveAplDir(dst int, capLen int) int {
+	if fs_mkdir("/sd/apl", 1) != 0 {
+		return setStrAddr(dst, "/sd/apl/", capLen)
+	}
+	fs_mkdir("/flash/apl", 1)
+	return setStrAddr(dst, "/flash/apl/", capLen)
+}
+
+func buildWsFilePath(nameAddr int) int {
+	pos := resolveAplDir(int(&pathBuf[0]), 64)
+	i := 0
+	var ch int
+	for peek1(nameAddr+i) != 0 && i < 16 && pos < 58 {
+		ch = peek1(nameAddr + i)
+		if ch >= 'a' && ch <= 'z' {
+			ch = ch - 32
+		}
+		if (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' {
+			poke1(int(&pathBuf[0])+pos, ch)
+			pos = pos + 1
+		}
+		i = i + 1
+	}
+	pos = appendStrAddr(int(&pathBuf[0]), pos, ".AWS", 64)
+	wsPathLen = pos
+	return pos
+}
+
+func wsFlushWrite() int {
+	if wsIoPos == 0 {
+		return 1
+	}
+	ok := 0
+	if wsFileOff == 0 {
+		ok = fs_write(pathBuf[0:wsPathLen], &fileIoBuf[0], wsIoPos)
+	} else {
+		ok = fs_write_at(pathBuf[0:wsPathLen], wsFileOff, &fileIoBuf[0], wsIoPos)
+	}
+	if ok == 0 {
+		return 0
+	}
+	wsFileOff = wsFileOff + wsIoPos
+	wsIoPos = 0
+	return 1
+}
+
+func wsPutByte(b int) int {
+	if wsIoPos >= FILE_IO_CAP {
+		if wsFlushWrite() == 0 {
+			return 0
+		}
+	}
+	fileIoBuf[wsIoPos] = byte(b)
+	wsIoPos = wsIoPos + 1
+	return 1
+}
+
+func wsPutI32(v int) int {
+	u := uint(v)
+	if wsPutByte(int(u&0xFF)) == 0 || wsPutByte(int((u>>8)&0xFF)) == 0 || wsPutByte(int((u>>16)&0xFF)) == 0 {
+		return 0
+	}
+	return wsPutByte(int((u >> 24) & 0xFF))
+}
+
+func wsGetByte() int {
+	if wsIoPos >= wsReadLen {
+		got := fs_read(pathBuf[0:wsPathLen], wsFileOff, &fileIoBuf[0], FILE_IO_CAP)
+		if got <= 0 {
+			return -1
+		}
+		wsFileOff = wsFileOff + got
+		wsReadLen = got
+		wsIoPos = 0
+	}
+	b := int(fileIoBuf[wsIoPos])
+	wsIoPos = wsIoPos + 1
+	return b
+}
+
+func wsGetI32(outVal *int) int {
+	b0 := wsGetByte()
+	b1 := wsGetByte()
+	b2 := wsGetByte()
+	b3 := wsGetByte()
+	if b0 < 0 || b1 < 0 || b2 < 0 || b3 < 0 {
+		return 0
+	}
+	poke4(int(outVal), int(uint(b0)|(uint(b1)<<8)|(uint(b2)<<16)|(uint(b3)<<24)))
+	return 1
+}
+
+func saveWorkspace(nameAddr int) {
+	if peek1(nameAddr) == 0 {
+		if peek1(int(&wsName[0])) == 'C' && peek1(int(&wsName[0])+5) == ' ' {
+			pushHistStr("NOT SAVED, THIS WS IS CLEAR WS", COL_ERR)
+			return
+		}
+		nameAddr = int(&wsName[0])
+	}
+	buildWsFilePath(nameAddr)
+	wsIoPos = 0
+	wsFileOff = 0
+
+	wsPutByte('A')
+	wsPutByte('P')
+	wsPutByte('L')
+	wsPutByte('1')
+
+	varCnt := 0
+	fnCnt := 0
+	var i int
+	var k int
+	var m int
+	for i = 0; i < MAX_SYMS; i = i + 1 {
+		if symUsed[i] != 0 && symVal[i] >= 0 {
+			varCnt = varCnt + 1
+		}
+	}
+	for i = 0; i < MAX_USER_FNS; i = i + 1 {
+		if fnUsed[i] != 0 {
+			fnCnt = fnCnt + 1
+		}
+	}
+	wsPutI32(varCnt)
+	wsPutI32(fnCnt)
+
+	for i = 0; i < MAX_SYMS; i = i + 1 {
+		if symUsed[i] != 0 && symVal[i] >= 0 {
+			m = symVal[i]
+			for k = 0; k < NAME_STRIDE; k = k + 1 {
+				wsPutByte(int(symName[i*NAME_STRIDE+k]))
+			}
+			wsPutByte(int(valRank[m]))
+			for k = 0; k < MAX_RANK; k = k + 1 {
+				wsPutI32(valShape[m*MAX_RANK+k])
+			}
+			wsPutI32(valLen[m])
+			for k = 0; k < valLen[m]; k = k + 1 {
+				if wsPutI32(valPool[valOff[m]+k]) == 0 {
+					pushHistStr("WS SAVE ERROR", COL_ERR)
+					return
+				}
+			}
+		}
+	}
+
+	for i = 0; i < MAX_USER_FNS; i = i + 1 {
+		if fnUsed[i] != 0 {
+			wsPutByte(int(fnArity[i]))
+			wsPutByte(int(fnHasRes[i]))
+			wsPutByte(int(fnLocCnt[i]))
+			wsPutByte(int(fnLineCnt[i]))
+			for k = 0; k < NAME_STRIDE; k = k + 1 {
+				wsPutByte(int(fnName[i*NAME_STRIDE+k]))
+			}
+			for k = 0; k < NAME_STRIDE; k = k + 1 {
+				wsPutByte(int(fnRes[i*NAME_STRIDE+k]))
+			}
+			for k = 0; k < NAME_STRIDE; k = k + 1 {
+				wsPutByte(int(fnLhs[i*NAME_STRIDE+k]))
+			}
+			for k = 0; k < NAME_STRIDE; k = k + 1 {
+				wsPutByte(int(fnRhs[i*NAME_STRIDE+k]))
+			}
+			for m = 0; m < int(fnLocCnt[i]); m = m + 1 {
+				for k = 0; k < NAME_STRIDE; k = k + 1 {
+					wsPutByte(int(fnLocNames[(i*MAX_FN_LOCALS+m)*NAME_STRIDE+k]))
+				}
+			}
+			for m = 0; m < int(fnLineCnt[i]); m = m + 1 {
+				varCnt = int(fnLineIdx[i*MAX_FN_LINES+m])
+				if varCnt >= 0 {
+					fnCnt = cstrLenAddr(int(&linePool[varCnt*FN_LINE_STRIDE]), FN_LINE_STRIDE)
+					wsPutByte(fnCnt)
+					for k = 0; k < fnCnt; k = k + 1 {
+						wsPutByte(int(linePool[varCnt*FN_LINE_STRIDE+k]))
+					}
+				} else {
+					wsPutByte(0)
+				}
+			}
+		}
+	}
+
+	if wsFlushWrite() == 0 {
+		pushHistStr("WS SAVE ERROR", COL_ERR)
+		return
+	}
+	if nameAddr != int(&wsName[0]) {
+		copyCStrAddr(int(&wsName[0]), nameAddr, 16)
+	}
+	k = appendStrAddr(int(&scratchLine[0]), 0, "SAVED ", 128)
+	copyCStrAddr(int(&scratchLine[0])+k, int(&wsName[0]), 128-k)
+	pushHistAddr(int(&scratchLine[0]), COL_SYS)
+}
+
+func loadWorkspace(nameAddr int) {
+	if peek1(nameAddr) == 0 {
+		pushHistStr("WS NOT FOUND", COL_ERR)
+		return
+	}
+	buildWsFilePath(nameAddr)
+	wsIoPos = 0
+	wsFileOff = 0
+	wsReadLen = 0
+
+	if wsGetByte() != 'A' || wsGetByte() != 'P' || wsGetByte() != 'L' || wsGetByte() != '1' {
+		pushHistStr("WS NOT FOUND", COL_ERR)
+		return
+	}
+	var varCnt int
+	var fnCnt int
+	if wsGetI32(&varCnt) == 0 || wsGetI32(&fnCnt) == 0 {
+		pushHistStr("WS CORRUPT", COL_ERR)
+		return
+	}
+
+	clearAllValuesAndSyms()
+	aplErr = 0
+
+	var vName [12]byte
+	var lTmp [56]byte
+	var i int
+	var k int
+	var m int
+	var ln int
+	var elem int
+
+	for i = 0; i < varCnt; i = i + 1 {
+		for k = 0; k < NAME_STRIDE; k = k + 1 {
+			m = wsGetByte()
+			if m < 0 {
+				pushHistStr("WS CORRUPT", COL_ERR)
+				return
+			}
+			vName[k] = byte(m)
+		}
+		vName[11] = 0
+		m = wsGetByte()
+		if m < 0 || m > MAX_RANK {
+			pushHistStr("WS CORRUPT", COL_ERR)
+			return
+		}
+		for k = 0; k < MAX_RANK; k = k + 1 {
+			if wsGetI32(&gSh[k]) == 0 {
+				pushHistStr("WS CORRUPT", COL_ERR)
+				return
+			}
+		}
+		if wsGetI32(&ln) == 0 {
+			pushHistStr("WS CORRUPT", COL_ERR)
+			return
+		}
+		m = allocArrayGSh(m)
+		if m < 0 || valLen[m] != ln {
+			pushHistStr("WS FULL", COL_ERR)
+			return
+		}
+		for k = 0; k < ln; k = k + 1 {
+			if wsGetI32(&elem) == 0 {
+				pushHistStr("WS CORRUPT", COL_ERR)
+				return
+			}
+			valPool[valOff[m]+k] = elem
+		}
+		k = internSym(int(&vName[0]))
+		if k >= 0 {
+			symVal[k] = m
+		}
+	}
+
+	for i = 0; i < fnCnt && i < MAX_USER_FNS; i = i + 1 {
+		fnArity[i] = byte(wsGetByte())
+		fnHasRes[i] = byte(wsGetByte())
+		m = wsGetByte()
+		ln = wsGetByte()
+		if m < 0 || m > MAX_FN_LOCALS || ln < 0 || ln > MAX_FN_LINES {
+			pushHistStr("WS CORRUPT", COL_ERR)
+			return
+		}
+		fnUsed[i] = 1
+		fnLocCnt[i] = byte(m)
+		fnLineCnt[i] = 0
+		for k = 0; k < NAME_STRIDE; k = k + 1 {
+			fnName[i*NAME_STRIDE+k] = byte(wsGetByte())
+		}
+		for k = 0; k < NAME_STRIDE; k = k + 1 {
+			fnRes[i*NAME_STRIDE+k] = byte(wsGetByte())
+		}
+		for k = 0; k < NAME_STRIDE; k = k + 1 {
+			fnLhs[i*NAME_STRIDE+k] = byte(wsGetByte())
+		}
+		for k = 0; k < NAME_STRIDE; k = k + 1 {
+			fnRhs[i*NAME_STRIDE+k] = byte(wsGetByte())
+		}
+		for elem = 0; elem < m; elem = elem + 1 {
+			for k = 0; k < NAME_STRIDE; k = k + 1 {
+				fnLocNames[(i*MAX_FN_LOCALS+elem)*NAME_STRIDE+k] = byte(wsGetByte())
+			}
+		}
+		for elem = 0; elem < ln; elem = elem + 1 {
+			m = wsGetByte()
+			if m < 0 || m >= FN_LINE_STRIDE {
+				pushHistStr("WS CORRUPT", COL_ERR)
+				return
+			}
+			for k = 0; k < m; k = k + 1 {
+				lTmp[k] = byte(wsGetByte())
+			}
+			lTmp[m] = 0
+			setFnLineText(i, elem+1, int(&lTmp[0]))
+		}
+	}
+
+	copyCStrAddr(int(&wsName[0]), nameAddr, 16)
+	k = appendStrAddr(int(&scratchLine[0]), 0, "SAVED WS LOADED: ", 128)
+	copyCStrAddr(int(&scratchLine[0])+k, int(&wsName[0]), 128-k)
+	pushHistAddr(int(&scratchLine[0]), COL_SYS)
+}
+
+func matchCmdPrefix(inAddr int, kw string) int {
+	n := len(kw)
+	i := 0
+	var ch int
+	for {
+		ch = peek1(inAddr + i)
+		if ch == 0 {
+			if i == 0 {
+				return 0
+			}
+			if i == n {
+				return 2
+			}
+			return 1
+		}
+		if ch >= 'a' && ch <= 'z' {
+			ch = ch - 32
+		}
+		if i >= n || ch != int(kw[i]) {
+			return 0
+		}
+		i = i + 1
+	}
+}
+
+func printIncorrectCommand() {
+	pushHistStr("INCORRECT COMMAND", COL_ERR)
+	pushHistStr("CMDS: )DIR )SAVE WS )LOAD WS )VARS )FNS", COL_SYS)
+	pushHistStr("      )CLEAR )ERASE NAME )WSID [WS]", COL_SYS)
+}
+
+func handleSystemCommand(addr int) {
+	var cmdWord [16]byte
+	var argWord [16]byte
+	var i int
+	var k int
+	var pos int
+	var nLen int
+
+	pos = 0
+	for peek1(addr+pos) == ' ' {
+		pos = pos + 1
+	}
+	if peek1(addr+pos) != ')' {
+		return
+	}
+	pos = scanIdentWord(addr, pos+1, int(&cmdWord[0]))
+	if pos < 0 {
+		printIncorrectCommand()
+		return
+	}
+	for peek1(addr+pos) == ' ' {
+		pos = pos + 1
+	}
+	i = 0
+	for peek1(addr+pos) != 0 && peek1(addr+pos) != ' ' && i < 15 {
+		k = peek1(addr + pos)
+		if k >= 'a' && k <= 'z' {
+			k = k - 32
+		}
+		argWord[i] = byte(k)
+		i = i + 1
+		pos = pos + 1
+	}
+	argWord[i] = 0
+
+	// Resolve exact command or unique abbreviation (1-letter or prefix)
+	cmdId := -1
+	matches := 0
+	for i = 0; i < 8; i = i + 1 {
+		if i == 0 {
+			k = matchCmdPrefix(int(&cmdWord[0]), "DIR")
+		} else if i == 1 {
+			k = matchCmdPrefix(int(&cmdWord[0]), "SAVE")
+		} else if i == 2 {
+			k = matchCmdPrefix(int(&cmdWord[0]), "LOAD")
+		} else if i == 3 {
+			k = matchCmdPrefix(int(&cmdWord[0]), "VARS")
+		} else if i == 4 {
+			k = matchCmdPrefix(int(&cmdWord[0]), "FNS")
+		} else if i == 5 {
+			k = matchCmdPrefix(int(&cmdWord[0]), "CLEAR")
+		} else if i == 6 {
+			k = matchCmdPrefix(int(&cmdWord[0]), "ERASE")
+		} else {
+			k = matchCmdPrefix(int(&cmdWord[0]), "WSID")
+		}
+		if k == 2 {
+			cmdId = i
+			matches = 1
+			break
+		}
+		if k == 1 {
+			cmdId = i
+			matches = matches + 1
+		}
+	}
+	if matches == 0 && matchCmdPrefix(int(&cmdWord[0]), "LIB") == 2 {
+		cmdId = 0
+		matches = 1
+	}
+	if matches != 1 {
+		printIncorrectCommand()
+		return
+	}
+
+	if cmdId == 0 {
+		pos = resolveAplDir(int(&pathBuf[0]), 64)
+		if pos > 1 && pathBuf[pos-1] == '/' {
+			pos = pos - 1
+		}
+		nLen = fs_ls(pathBuf[0:pos], &fsEntries[0], MAX_FS_LIST)
+		if nLen <= 0 {
+			pushHistStr("(NO SAVED WORKSPACES)", COL_SYS)
+			return
+		}
+		pos = 0
+		poke1(int(&scratchLine[0]), 0)
+		for i = 0; i < nLen; i = i + 1 {
+			k = int(&fsEntries[i*FS_ENTRY_SIZE])
+			if peek1(k+80) == 0 {
+				wsPathLen = cstrLenAddr(k, 64)
+				if wsPathLen > 4 && peek1(k+wsPathLen-4) == '.' {
+					wsPathLen = wsPathLen - 4
+				}
+				if pos > 0 && pos+wsPathLen+2 > COLS {
+					pushHistRawSpan(int(&scratchLine[0]), pos, COL_SYS)
+					pos = 0
+				}
+				if pos > 0 {
+					pos = appendStrAddr(int(&scratchLine[0]), pos, "  ", 128)
+				}
+				memcpy(int(&scratchLine[0])+pos, k, wsPathLen)
+				pos = pos + wsPathLen
+				poke1(int(&scratchLine[0])+pos, 0)
+			}
+		}
+		if pos > 0 {
+			pushHistRawSpan(int(&scratchLine[0]), pos, COL_SYS)
+		} else {
+			pushHistStr("(NO SAVED WORKSPACES)", COL_SYS)
+		}
+		return
+	}
+
+	if cmdId == 1 {
+		saveWorkspace(int(&argWord[0]))
+		return
+	}
+	if cmdId == 2 {
+		loadWorkspace(int(&argWord[0]))
+		return
+	}
+	if cmdId == 3 {
+		pos = 0
+		nLen = 0
+		for i = 0; i < MAX_SYMS; i = i + 1 {
+			if symUsed[i] != 0 && symVal[i] >= 0 {
+				k = int(&symName[i*NAME_STRIDE])
+				wsPathLen = cstrLenAddr(k, NAME_STRIDE)
+				if pos > 0 && pos+wsPathLen+2 > COLS {
+					pushHistRawSpan(int(&scratchLine[0]), pos, COL_SYS)
+					pos = 0
+				}
+				if pos > 0 {
+					pos = appendStrAddr(int(&scratchLine[0]), pos, "  ", 128)
+				}
+				memcpy(int(&scratchLine[0])+pos, k, wsPathLen)
+				pos = pos + wsPathLen
+				poke1(int(&scratchLine[0])+pos, 0)
+				nLen = nLen + 1
+			}
+		}
+		if pos > 0 {
+			pushHistRawSpan(int(&scratchLine[0]), pos, COL_SYS)
+		} else if nLen == 0 {
+			pushHistStr("(NO VARS)", COL_SYS)
+		}
+		return
+	}
+	if cmdId == 4 {
+		pos = 0
+		nLen = 0
+		for i = 0; i < MAX_USER_FNS; i = i + 1 {
+			if fnUsed[i] != 0 {
+				k = int(&fnName[i*NAME_STRIDE])
+				wsPathLen = cstrLenAddr(k, NAME_STRIDE)
+				if pos > 0 && pos+wsPathLen+2 > COLS {
+					pushHistRawSpan(int(&scratchLine[0]), pos, COL_SYS)
+					pos = 0
+				}
+				if pos > 0 {
+					pos = appendStrAddr(int(&scratchLine[0]), pos, "  ", 128)
+				}
+				memcpy(int(&scratchLine[0])+pos, k, wsPathLen)
+				pos = pos + wsPathLen
+				poke1(int(&scratchLine[0])+pos, 0)
+				nLen = nLen + 1
+			}
+		}
+		if pos > 0 {
+			pushHistRawSpan(int(&scratchLine[0]), pos, COL_SYS)
+		} else if nLen == 0 {
+			pushHistStr("(NO FNS)", COL_SYS)
+		}
+		return
+	}
+	if cmdId == 5 {
+		clearAllValuesAndSyms()
+		pushHistStr("CLEAR WS", COL_SYS)
+		return
+	}
+	if cmdId == 6 {
+		if argWord[0] == 0 {
+			printIncorrectCommand()
+			return
+		}
+		i = findSym(int(&argWord[0]))
+		if i >= 0 {
+			symUsed[i] = 0
+			symVal[i] = -1
+		}
+		i = findUserFn(int(&argWord[0]))
+		if i >= 0 {
+			for k = 0; k < MAX_FN_LINES; k = k + 1 {
+				pos = int(fnLineIdx[i*MAX_FN_LINES+k])
+				if pos >= 0 && pos < LINE_POOL_CAP {
+					linePoolUsed[pos] = 0
+				}
+				fnLineIdx[i*MAX_FN_LINES+k] = -1
+			}
+			fnLineCnt[i] = 0
+			fnUsed[i] = 0
+			if defFnIdx == i {
+				defFnIdx = -1
+			}
+		}
+		return
+	}
+	if cmdId == 7 {
+		if argWord[0] != 0 {
+			pos = appendStrAddr(int(&scratchLine[0]), 0, "WAS ", 128)
+			copyCStrAddr(int(&scratchLine[0])+pos, int(&wsName[0]), 128-pos)
+			copyCStrAddr(int(&wsName[0]), int(&argWord[0]), 16)
+			pushHistAddr(int(&scratchLine[0]), COL_SYS)
+		} else {
+			pushHistAddr(int(&wsName[0]), COL_SYS)
+		}
+		return
+	}
+	printIncorrectCommand()
+}
+
+func executeSubmittedLine(addr int) {
+	if defFnIdx >= 0 {
+		handleDelEditorLine(addr)
+		return
+	}
+	pos := setStrAddr(int(&scratchLine[0]), "      ", 128)
+	copyCStrAddr(int(&scratchLine[0])+pos, addr, 128-pos)
+	pushHistAddr(int(&scratchLine[0]), COL_INPUT)
+
+	p := 0
+	for peek1(addr+p) == ' ' {
+		p = p + 1
+	}
+	ch := peek1(addr + p)
+	if ch == 0 || ch == CH_LAMP {
+		return
+	}
+	if ch == ')' {
+		handleSystemCommand(addr + p)
+		return
+	}
+	if ch == CH_DEL {
+		aplErr = 0
+		openDelDefinition(addr + p)
+		if aplErr != 0 {
+			pushHistAddr(int(&aplErrMsg[0]), COL_ERR)
+		}
+		return
+	}
+
+	aplErr = 0
+	nodeCnt = 0
+	subCnt = 0
+	workSP = 0
+	evalSP = 0
+	callSP = 0
+	shadowSP = 0
+
+	if tokenizeLine(addr+p) == 0 {
+		pushHistAddr(int(&aplErrMsg[0]), COL_ERR)
+		tokCnt = 0
+		return
+	}
+	if tokCnt == 0 {
+		return
+	}
+	root := parseExprTokens(0, tokCnt)
+	tokCnt = 0
+	if aplErr != 0 || root < 0 {
+		pushHistAddr(int(&aplErrMsg[0]), COL_ERR)
+		nodeCnt = 0
+		subCnt = 0
+		return
+	}
+
+	suppressPrint := 0
+	if nodeKind[root] == ND_ASSIGN || nodeKind[root] == ND_SUB_ASSIGN || nodeKind[root] == ND_BRANCH {
+		suppressPrint = 1
+	}
+	isEvaluating = 1
+	pushWorkItem(W_EVAL_NODE, root, 0, 0)
+	runWorkLoop()
+	isEvaluating = 0
+
+	if aplErr != 0 {
+		pushHistAddr(int(&aplErrMsg[0]), COL_ERR)
+	} else if evalSP > 0 {
+		root = evalStack[evalSP-1]
+		evalSP = 0
+		if suppressPrint == 0 && root != VAL_VOID && root >= 0 {
+			printAplValue(root)
+		}
+	}
+	nodeCnt = 0
+	subCnt = 0
+}
+
+// ============================================================================
+// 320x240 Custom APL Glyph Renderer, Transcript View & 6x11 Touch Keyboard
+// ============================================================================
+
+func drawAplChar(x int, y int, ch int, fg int, bg int, scale int) {
+	if ch >= 0x80 && ch <= 0x8E {
+		var r int
+		var c int
+		var bits int
+		var col uint16
+		for r = 0; r < 8; r = r + 1 {
+			bits = int(aplGlyphBits[(ch-0x80)*8+r])
+			for c = 0; c < 6; c = c + 1 {
+				col = uint16(bg)
+				if c < 5 && ((bits>>uint(4-c))&1) != 0 {
+					col = uint16(fg)
+				}
+				if scale == 1 {
+					glyphPix[r*6+c] = col
+				} else {
+					glyphPix[(r*2)*12+c*2] = col
+					glyphPix[(r*2)*12+c*2+1] = col
+					glyphPix[(r*2)*12+c*2+12] = col
+					glyphPix[(r*2)*12+c*2+13] = col
+				}
+			}
+		}
+		tft_push_rgb565(x, y, 6*scale, 8*scale, int(&glyphPix[0]))
+		return
+	}
+	if ch < 32 || ch > 126 {
+		ch = '?'
+	}
+	tft_draw_char(x, y, ch, fg, bg, scale)
+}
+
+func drawAplBytes(x int, y int, addr int, maxChars int, fg int, bg int) {
+	i := 0
+	for i < maxChars && peek1(addr+i) != 0 {
+		drawAplChar(x+i*CELL_W, y, peek1(addr+i), fg, bg, 1)
+		i = i + 1
+	}
+}
+
+func drawTopBar() {
+	topBg := COL_TOP_BG
+	if defFnIdx >= 0 {
+		topBg = COL_TOP_DEF
+	}
+	tft_fill_rect(0, 0, SCREEN_W, TOP_H, topBg)
+	tft_draw_fast_hline(0, TOP_H-1, SCREEN_W, 0x39E7)
+	DrawExitWedge()
+	tx := CornerSize() + 4
+	if tx < 18 {
+		tx = 18
+	}
+	if defFnIdx >= 0 {
+		drawAplChar(tx, 4, CH_DEL, COL_KEY_APL_B, topBg, 1)
+		drawAplBytes(tx+8, 4, int(&fnName[defFnIdx*NAME_STRIDE]), 12, WHITE, topBg)
+	} else {
+		tft_set_text_color(COL_KEY_APL_B, topBg)
+		tft_draw_string("APL", tx, 4, 1)
+		drawAplBytes(tx+24, 4, int(&wsName[0]), 16, CYAN, topBg)
+	}
+
+	tft_set_text_datum(MC_DATUM)
+	tft_fill_rect(180, 1, 24, 14, 0x2124)
+	tft_draw_rect(180, 1, 24, 14, 0x5ACB)
+	tft_set_text_color(WHITE, 0x2124)
+	tft_draw_string("UP", 192, 8, 1)
+
+	tft_fill_rect(206, 1, 24, 14, 0x2124)
+	tft_draw_rect(206, 1, 24, 14, 0x5ACB)
+	tft_draw_string("DN", 218, 8, 1)
+
+	if isEvaluating != 0 {
+		tft_fill_rect(232, 1, 42, 14, 0x6000)
+		tft_draw_rect(232, 1, 42, 14, RED)
+		tft_set_text_color(WHITE, 0x6000)
+		tft_draw_string("BRK", 253, 8, 1)
+	} else {
+		tft_fill_rect(232, 1, 42, 14, 0x2124)
+		tft_draw_rect(232, 1, 42, 14, 0x5ACB)
+		tft_set_text_color(YELLOW, 0x2124)
+		tft_draw_string("CLR", 253, 8, 1)
+	}
+
+	tx = 0x2124
+	if kbVisible == 0 {
+		tx = 0x0360
+	}
+	tft_fill_rect(276, 1, 42, 14, tx)
+	tft_draw_rect(276, 1, 42, 14, 0x5ACB)
+	tft_set_text_color(WHITE, tx)
+	tft_draw_string("KB", 297, 8, 1)
+	tft_set_text_datum(TL_DATUM)
+}
+
+func formatPromptPrefix(dst int) int {
+	if defFnIdx >= 0 {
+		p := appendByteAddr(dst, 0, '[', 16)
+		p = appendAplIntAddr(dst, p, defLineNum, 16)
+		return appendStrAddr(dst, p, "] ", 16)
+	}
+	return setStrAddr(dst, "      ", 16)
+}
+
+func drawInputRow() {
+	visRows := 22
+	if kbVisible != 0 {
+		visRows = 10
+	}
+	iy := TOP_H + (visRows-1)*CELL_H
+	rowH := SCREEN_H - iy
+	if kbVisible != 0 {
+		rowH = KB_Y - iy
+	}
+	tft_fill_rect(0, iy, SCREEN_W, rowH, 0x0000)
+
+	var pfx [16]byte
+	pfxLen := formatPromptPrefix(int(&pfx[0]))
+	drawAplBytes(4, iy+1, int(&pfx[0]), pfxLen, COL_SYS, 0x0000)
+
+	avail := COLS - pfxLen
+	viewStart := 0
+	if editCur >= avail {
+		viewStart = editCur - avail + 1
+	}
+	rem := editLen - viewStart
+	if rem > avail {
+		rem = avail
+	}
+	if rem > 0 {
+		drawAplBytes(4+pfxLen*CELL_W, iy+1, int(&editBuf[viewStart]), rem, COL_INPUT, 0x0000)
+	}
+	rem = pfxLen + (editCur - viewStart)
+	if rem >= 0 && rem < COLS {
+		tft_fill_rect(4+rem*CELL_W, iy+9, CELL_W, 2, COL_CURSOR)
+	}
+}
+
+func drawTranscript() {
+	histRows := 21
+	transH := SCREEN_H - TOP_H
+	if kbVisible != 0 {
+		histRows = 9
+		transH = KB_Y - TOP_H
+	}
+	tft_fill_rect(0, TOP_H, SCREEN_W, transH-CELL_H, COL_BG)
+
+	if histScroll > histCount-histRows {
+		histScroll = histCount - histRows
+	}
+	if histScroll < 0 {
+		histScroll = 0
+	}
+	endIdx := histCount - histScroll
+	startIdx := endIdx - histRows
+	if startIdx < 0 {
+		startIdx = 0
+	}
+	var i int
+	for i = startIdx; i < endIdx; i = i + 1 {
+		drawAplBytes(4, TOP_H+(i-startIdx)*CELL_H+1, int(&histBuf[i*HIST_STRIDE]), COLS, int(histCol[i]), COL_BG)
+	}
+	drawInputRow()
+}
+
+func drawOneKey(r int, c int, flash int) {
+	kx := KB_LEFT_X + c*KEY_W
+	ky := KB_Y + r*KEY_H
+	code := int(kbMap[r*KB_COLS+c])
+	bg := COL_KEY_LET
+	fg := WHITE
+	border := 0x4228
+
+	if r <= 1 || code == CH_HBAR || code == '[' || code == ']' || code == CH_JOT || code == '.' {
+		bg = COL_KEY_APL
+		fg = COL_KEY_APL_B
+		border = 0x738E
+		if code == CH_DEL && defFnIdx >= 0 {
+			bg = 0x0360
+			fg = WHITE
+			border = GREEN
+		}
+	} else if r == 2 {
+		bg = COL_KEY_NUM
+		fg = CYAN
+		border = 0x3A92
+	}
+	if code == CH_BS {
+		bg = COL_KEY_BS
+		fg = WHITE
+		border = RED
+	} else if code == ' ' {
+		bg = COL_KEY_ACT
+		fg = WHITE
+		border = 0x6B6D
+	} else if code == '\n' {
+		bg = COL_KEY_EXE
+		fg = WHITE
+		border = GREEN
+	}
+	if flash != 0 {
+		bg = 0x6B6D
+		fg = WHITE
+	}
+
+	tft_fill_rect(kx+1, ky+1, KEY_W-2, KEY_H-2, bg)
+	tft_draw_rect(kx+1, ky+1, KEY_W-2, KEY_H-2, border)
+
+	if code == ' ' || code == '\n' {
+		tft_set_text_datum(MC_DATUM)
+		tft_set_text_color(fg, bg)
+		if code == ' ' {
+			tft_draw_string("SPC", kx+KEY_W/2, ky+KEY_H/2, 1)
+		} else {
+			tft_draw_string("EXE", kx+KEY_W/2, ky+KEY_H/2, 1)
+		}
+		tft_set_text_datum(TL_DATUM)
+	} else {
+		drawAplChar(kx+9, ky+2, code, fg, bg, 2)
+	}
+}
+
+func drawKeyboard() {
+	if kbVisible == 0 {
+		return
+	}
+	tft_fill_rect(0, KB_Y, SCREEN_W, SCREEN_H-KB_Y, COL_KB_BG)
+	tft_draw_fast_hline(0, KB_Y, SCREEN_W, 0x4A69)
+	var r int
+	var c int
+	for r = 0; r < KB_ROWS; r = r + 1 {
+		for c = 0; c < KB_COLS; c = c + 1 {
+			drawOneKey(r, c, 0)
+		}
+	}
+}
+
+func handleTouch(tx int, ty int) {
+	var pfx [16]byte
+	var lineCopy [56]byte
+	var r int
+	var c int
+	var i int
+
+	if ty < TOP_H {
+		if tx >= 180 && tx < 205 {
+			histScroll = histScroll + 4
+			drawTranscript()
+		} else if tx >= 205 && tx < 231 {
+			histScroll = histScroll - 4
+			drawTranscript()
+		} else if tx >= 232 && tx < 275 {
+			if editLen > 0 {
+				editLen = 0
+				editCur = 0
+				editBuf[0] = 0
+				drawInputRow()
+			} else if histScroll != 0 {
+				histScroll = 0
+				drawTranscript()
+			}
+		} else if tx >= 276 {
+			kbVisible = 1 - kbVisible
+			drawTopBar()
+			drawTranscript()
+			drawKeyboard()
+		}
+		return
+	}
+
+	r = SCREEN_H
+	c = 22
+	if kbVisible != 0 {
+		r = KB_Y
+		c = 10
+	}
+	if ty < r {
+		i = (ty - TOP_H) / CELL_H
+		if i >= c-1 {
+			r = formatPromptPrefix(int(&pfx[0]))
+			c = 0
+			if editCur >= COLS-r {
+				c = editCur - (COLS - r) + 1
+			}
+			i = c + ((tx - 4) / CELL_W) - r
+			if i < 0 {
+				i = 0
+			}
+			if i > editLen {
+				i = editLen
+			}
+			editCur = i
+			drawInputRow()
+		} else {
+			r = histCount - histScroll
+			c = r - (c - 1)
+			if c < 0 {
+				c = 0
+			}
+			i = c + i
+			if i >= c && i < r && i < histCount {
+				r = int(&histBuf[i*HIST_STRIDE])
+				c = 0
+				if peek1(r) == ' ' && peek1(r+1) == ' ' {
+					for peek1(r+c) == ' ' && c < 6 {
+						c = c + 1
+					}
+				} else if peek1(r) == '[' {
+					c = 1
+					for peek1(r+c) >= '0' && peek1(r+c) <= '9' {
+						c = c + 1
+					}
+					if peek1(r+c) == ']' && peek1(r+c+1) == ' ' {
+						c = c + 2
+					} else {
+						c = 0
+					}
+				}
+				editLen = copyCStrAddr(int(&editBuf[0]), r+c, EDIT_MAX+1)
+				editCur = editLen
+				drawInputRow()
+			}
+		}
+		return
+	}
+
+	if kbVisible != 0 && ty >= KB_Y {
+		r = (ty - KB_Y) / KEY_H
+		c = (tx - KB_LEFT_X) / KEY_W
+		if r < 0 || r >= KB_ROWS || c < 0 || c >= KB_COLS {
+			return
+		}
+		i = int(kbMap[r*KB_COLS+c])
+		drawOneKey(r, c, 1)
+		os_delay_ms(35)
+		drawOneKey(r, c, 0)
+
+		if i == CH_BS {
+			if editCur > 0 {
+				for r = editCur - 1; r < editLen-1; r = r + 1 {
+					editBuf[r] = editBuf[r+1]
+				}
+				editLen = editLen - 1
+				editCur = editCur - 1
+				editBuf[editLen] = 0
+				drawInputRow()
+			}
+		} else if i == '\n' {
+			copyCStrAddr(int(&lineCopy[0]), int(&editBuf[0]), 56)
+			editLen = 0
+			editCur = 0
+			editBuf[0] = 0
+			r = defFnIdx
+			executeSubmittedLine(int(&lineCopy[0]))
+			drawTopBar()
+			drawTranscript()
+			if (r < 0) != (defFnIdx < 0) {
+				drawKeyboard()
+			}
+		} else if editLen < EDIT_MAX {
+			for r = editLen; r > editCur; r = r - 1 {
+				editBuf[r] = editBuf[r-1]
+			}
+			editBuf[editCur] = byte(i)
+			editLen = editLen + 1
+			editCur = editCur + 1
+			editBuf[editLen] = 0
+			drawInputRow()
+		}
+	}
+}
+
+func main() {
+	initAplGlyphsAndKeyboard()
+	clearAllValuesAndSyms()
+	editBuf[0] = 0
+	editLen = 0
+	editCur = 0
+
+	pushHistStr("LAKATOS APL\\360 (INT, 0-ORIGIN)", COL_SYS)
+	pushHistStr("CLEAR WS", COL_SYS)
+
+	drawTopBar()
+	drawTranscript()
+	drawKeyboard()
+
+	for {
+		clicked, tx, ty := os_read_click()
+		if clicked {
+			handleTouch(tx, ty)
+		}
+		os_delay_ms(12)
+	}
+}

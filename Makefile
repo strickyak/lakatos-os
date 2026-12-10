@@ -26,7 +26,7 @@ all:
 	@echo "  make demo2          Compile and upload demo2 (src/demo2/) to CYD"
 	@echo "  make build-demo1    Compile demo1 without uploading"
 	@echo "  make build-demo2    Compile demo2 without uploading"
-	@echo "  make monitor        Open 115200 baud serial monitor"
+	@echo "  make monitor        Open 921600 baud serial monitor"
 	@echo "  make wipe           Erase all flash (kernel, NVS config, /flash) on CYD"
 	@echo "  make clean          Clean PlatformIO and .lapp build artifacts"
 	@echo "================================================================"
@@ -83,6 +83,7 @@ apps: lakat
 	$(LAKAT) compile -req $(REQ) -title "Wind Chimes" -o build/apps/wind.lapp apps/wind/wind.lgolf
 	$(LAKAT) compile -req $(REQ) -title "3D Dice Roller" -o build/apps/dice-3d.lapp apps/dice-3d/dice-3d.lgolf
 	$(LAKAT) compile -req $(REQ) -title "Croquet 3D World" -o build/apps/croquet.lapp apps/croquet/croquet.lgolf
+	$(LAKAT) compile -req $(REQ) -title "apl" -o build/apps/apl.lapp apps/apl/apl.lgolf
 	$(LAKAT) compile -req $(REQ) -title "basic" -o build/apps/basic.lapp apps/basic/basic.lgolf
 	$(LAKAT) compile -req $(REQ) -title "logo" -o build/apps/logo.lapp apps/logo/logo.lgolf
 	$(LAKAT) compile -req $(REQ) -title "chat" -o build/apps/chat.lapp apps/chat/chat.lgolf
@@ -149,7 +150,7 @@ build-demo2:
 	$(PIO) run -e demo2
 
 monitor:
-	$(PIO) device monitor -b 115200
+	$(PIO) device monitor -b 921600
 
 cf: lakat
 	$(LAKAT) tether -mount="" -drain=2s < $(SECRETS)

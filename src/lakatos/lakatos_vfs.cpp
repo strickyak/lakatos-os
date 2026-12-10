@@ -115,79 +115,86 @@ static bool pcNetCall(const String& cmd, String& outRest,
   Serial.flush();
 
   String line;
-  line.reserve(256);
+  line.reserve(512);
   uint32_t startMs = millis();
+  uint32_t lastRxMs = startMs;
   bool ok = false;
   bool done = false;
 
   while (!done && (uint32_t)(millis() - startMs) < timeoutMs) {
-    if (Serial.available() > 0) {
-      int ch = Serial.read();
-      if (ch < 0) continue;
-      if (ch == '\r') continue;
-      if (ch != '\n') {
-        if (line.length() < 2048) line += (char)ch;
-        continue;
-      }
-      if (line.length() == 0) continue;
-
-      if (line.startsWith("@FUSE ")) {
-        String fRest = line.substring(6);
-        fRest.trim();
-        int sp = fRest.indexOf(' ');
-        if (sp > 0) {
-          String fSeq = fRest.substring(0, sp);
-          Serial.printf("@@FUSE %s ERR EBUSY\r\n", fSeq.c_str());
+    int avail = Serial.available();
+    if (avail > 0) {
+      lastRxMs = millis();
+      while (avail-- > 0 && !done) {
+        int ch = Serial.read();
+        if (ch < 0) break;
+        if (ch == '\r') continue;
+        if (ch != '\n') {
+          if (line.length() < 4096) line += (char)ch;
+          continue;
         }
-      } else if (line.startsWith("@PCNET_ENT ")) {
-        String rest = line.substring(11);
-        int sp1 = rest.indexOf(' ');
-        if (sp1 > 0 && rest.substring(0, sp1) == seqStr) {
-          startMs = millis();
-          if (lsCtx) {
-            int sp2 = rest.indexOf(' ', sp1 + 1);
-            int sp3 = (sp2 > 0) ? rest.indexOf(' ', sp2 + 1) : -1;
-            int sp4 = (sp3 > 0) ? rest.indexOf(' ', sp3 + 1) : -1;
-            if (sp4 > 0) {
-              LakatosFsEntry e;
-              memset(&e, 0, sizeof(e));
-              e.isDir = (rest.substring(sp1 + 1, sp2) == "1");
-              e.size  = atoll(rest.substring(sp2 + 1, sp3).c_str());
-              e.mtime = atoll(rest.substring(sp3 + 1, sp4).c_str());
-              String nm = rest.substring(sp4 + 1);
-              strncpy(e.name, nm.c_str(), sizeof(e.name) - 1);
-              e.name[sizeof(e.name) - 1] = '\0';
-              if (e.name[0] != '\0') {
-                if (lsCtx->outEntries && lsCtx->storedCount < lsCtx->maxEntries) {
-                  lsCtx->outEntries[lsCtx->storedCount++] = e;
-                } else if (!lsCtx->outEntries && lsCtx->cb) {
-                  lsCtx->cb(e, lsCtx->cbUser);
-                  lsCtx->storedCount++;
+        if (line.length() == 0) continue;
+
+        if (line.startsWith("@FUSE ")) {
+          String fRest = line.substring(6);
+          fRest.trim();
+          int sp = fRest.indexOf(' ');
+          if (sp > 0) {
+            String fSeq = fRest.substring(0, sp);
+            Serial.printf("@@FUSE %s ERR EBUSY\r\n", fSeq.c_str());
+          }
+        } else if (line.startsWith("@PCNET_ENT ")) {
+          String rest = line.substring(11);
+          int sp1 = rest.indexOf(' ');
+          if (sp1 > 0 && rest.substring(0, sp1) == seqStr) {
+            startMs = millis();
+            if (lsCtx) {
+              int sp2 = rest.indexOf(' ', sp1 + 1);
+              int sp3 = (sp2 > 0) ? rest.indexOf(' ', sp2 + 1) : -1;
+              int sp4 = (sp3 > 0) ? rest.indexOf(' ', sp3 + 1) : -1;
+              if (sp4 > 0) {
+                LakatosFsEntry e;
+                memset(&e, 0, sizeof(e));
+                e.isDir = (rest.substring(sp1 + 1, sp2) == "1");
+                e.size  = atoll(rest.substring(sp2 + 1, sp3).c_str());
+                e.mtime = atoll(rest.substring(sp3 + 1, sp4).c_str());
+                String nm = rest.substring(sp4 + 1);
+                strncpy(e.name, nm.c_str(), sizeof(e.name) - 1);
+                e.name[sizeof(e.name) - 1] = '\0';
+                if (e.name[0] != '\0') {
+                  if (lsCtx->outEntries && lsCtx->storedCount < lsCtx->maxEntries) {
+                    lsCtx->outEntries[lsCtx->storedCount++] = e;
+                  } else if (!lsCtx->outEntries && lsCtx->cb) {
+                    lsCtx->cb(e, lsCtx->cbUser);
+                    lsCtx->storedCount++;
+                  }
                 }
               }
             }
           }
-        }
-      } else if (line.startsWith("@PCNET ")) {
-        String rest = line.substring(7);
-        int sp1 = rest.indexOf(' ');
-        if (sp1 > 0 && rest.substring(0, sp1) == seqStr) {
-          String rem = rest.substring(sp1 + 1);
-          int sp2 = rem.indexOf(' ');
-          String status = (sp2 > 0) ? rem.substring(0, sp2) : rem;
-          String tail   = (sp2 > 0) ? rem.substring(sp2 + 1) : "";
-          tail.trim();
-          if (status == "OK") {
-            outRest = tail;
-            ok = true;
-          } else {
-            setPcNetErrCode(tail);
-            ok = false;
+        } else if (line.startsWith("@PCNET ")) {
+          String rest = line.substring(7);
+          int sp1 = rest.indexOf(' ');
+          if (sp1 > 0 && rest.substring(0, sp1) == seqStr) {
+            String rem = rest.substring(sp1 + 1);
+            int sp2 = rem.indexOf(' ');
+            String status = (sp2 > 0) ? rem.substring(0, sp2) : rem;
+            String tail   = (sp2 > 0) ? rem.substring(sp2 + 1) : "";
+            tail.trim();
+            if (status == "OK") {
+              outRest = tail;
+              ok = true;
+            } else {
+              setPcNetErrCode(tail);
+              ok = false;
+            }
+            done = true;
           }
-          done = true;
         }
+        line = "";
       }
-      line = "";
+    } else if ((uint32_t)(millis() - lastRxMs) < 3) {
+      delayMicroseconds(100);
     } else {
       vTaskDelay(1);
     }
@@ -226,7 +233,7 @@ static int32_t pcNetRead(const String& subPath, uint32_t offset, void* buf, size
   size_t total = 0;
   while (total < len) {
     size_t want = len - total;
-    if (want > 1024) want = 1024;
+    if (want > 2048) want = 2048;
     String cmd = "READ " + subPath + " " + String((unsigned long)(offset + total)) + " " + String((unsigned)want);
     String rest;
     if (!pcNetCall(cmd, rest, nullptr, 4000)) {
@@ -257,7 +264,7 @@ static bool pcNetWrite(const String& subPath, const char* mode, uint32_t offset,
   size_t sent = 0;
   while (sent < len) {
     size_t chunk = len - sent;
-    if (chunk > 768) chunk = 768;
+    if (chunk > 1536) chunk = 1536;
     const char* m = (sent == 0) ? mode : "A";
     String b64 = pcNetB64Encode(src + sent, chunk);
     String cmd = "WRITE " + subPath + " " + String(m) + " " + String((unsigned long)(offset + sent)) + " " + b64;

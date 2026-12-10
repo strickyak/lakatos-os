@@ -1539,19 +1539,28 @@ static void launchAppAndRestoreShell(const char* appPath) {
   bool ok = lakatosRunAppFromFile(appPath, &exitCode, &errMsg);
   lakatosWaitTouchRelease();
   gLastHomeActivityMs = millis();
+  if (!ok && errMsg.startsWith("NEEDS_KERNEL:")) {
+    Serial.printf("[Lakatos] App '%s' launch failed: %s\r\n", appPath, errMsg.c_str());
+    int64_t reqVer = atoll(errMsg.c_str() + 13);
+    if (lakatosAutoUpgradeKernelForApp(appPath, reqVer)) {
+      lakatosSetAppArg("");
+      lakatosSetAppTimeoutMs(0);
+      errMsg = "";
+      ok = lakatosRunAppFromFile(appPath, &exitCode, &errMsg, /*ignoreKernelVer=*/true);
+      lakatosWaitTouchRelease();
+    }
+    gLastHomeActivityMs = millis();
+  }
   if (ok) {
     lakatosDevLogf("App Exited: %s (code=%d)", appPath, exitCode);
     snprintf(gStatusMsg, sizeof(gStatusMsg), "Exited (%d): %s", exitCode, appPath);
     lakatosSetRgbLed(false, true, false, 200);
   } else {
-    Serial.printf("[Lakatos] App '%s' launch failed: %s\r\n", appPath, errMsg.c_str());
+    if (!errMsg.startsWith("NEEDS_KERNEL:")) {
+      Serial.printf("[Lakatos] App '%s' launch failed: %s\r\n", appPath, errMsg.c_str());
+    }
     snprintf(gStatusMsg, sizeof(gStatusMsg), "Err: %s", errMsg.c_str());
     lakatosSetRgbLed(true, false, false, 400);
-    if (errMsg.startsWith("NEEDS_KERNEL:")) {
-      int64_t reqVer = atoll(errMsg.c_str() + 13);
-      lakatosAutoUpgradeKernelForApp(appPath, reqVer);
-      gLastHomeActivityMs = millis();
-    }
   }
   refreshActiveScreen();
 }
@@ -1630,7 +1639,13 @@ static void stepAmbientMode() {
     Serial.printf("[Lakatos] Ambient app '%s' launch failed: %s\r\n", appPath, errMsg.c_str());
     if (errMsg.startsWith("NEEDS_KERNEL:")) {
       int64_t reqVer = atoll(errMsg.c_str() + 13);
-      lakatosAutoUpgradeKernelForApp(appPath, reqVer);
+      if (lakatosAutoUpgradeKernelForApp(appPath, reqVer)) {
+        lakatosSetAppArg(argBuf);
+        lakatosSetAppTimeoutMs(0);
+        errMsg = "";
+        ok = lakatosRunAppFromFile(appPath, &exitCode, &errMsg, /*ignoreKernelVer=*/true);
+        lakatosWaitTouchRelease();
+      }
     }
   }
 
@@ -1726,7 +1741,13 @@ static void stepDemoMode() {
     Serial.printf("[Lakatos] Demo app '%s' launch failed: %s\r\n", appPath, errMsg.c_str());
     if (errMsg.startsWith("NEEDS_KERNEL:")) {
       int64_t reqVer = atoll(errMsg.c_str() + 13);
-      lakatosAutoUpgradeKernelForApp(appPath, reqVer);
+      if (lakatosAutoUpgradeKernelForApp(appPath, reqVer)) {
+        lakatosSetAppArg(argBuf);
+        lakatosSetAppTimeoutMs((uint32_t)demoSec * 1000u);
+        errMsg = "";
+        ok = lakatosRunAppFromFile(appPath, &exitCode, &errMsg, /*ignoreKernelVer=*/true);
+        lakatosWaitTouchRelease();
+      }
     }
   }
 
@@ -2268,8 +2289,8 @@ static void handleSerialCommand() {
 
 void setup() {
   esp_bt_controller_mem_release(ESP_BT_MODE_BTDM);
-  Serial.setRxBufferSize(4096);
-  Serial.begin(115200);
+  Serial.setRxBufferSize(8192);
+  Serial.begin(921600);
   delay(80);
   Serial.println("\r\n================================================");
   Serial.println("  Lakatos OS & LCode 32-Bit Bytecode Runtime");

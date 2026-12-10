@@ -348,7 +348,8 @@ static bool decodeAndRenderPng(PngReader& reader, int dstX, int dstY,
     return false;
   }
 
-  bool dictFromArena = !lakatosIsNativeAppRunning() && (LAKATOS_APP_DRAM_SIZE >= TINFL_LZ_DICT_SIZE);
+  bool dictFromArena = !lakatosIsNativeAppRunning() && !gLakatosLCodeUsesArena &&
+                       (LAKATOS_APP_DRAM_SIZE >= TINFL_LZ_DICT_SIZE);
   bool stFromArena   = dictFromArena &&
                        (LAKATOS_APP_DRAM_SIZE >= TINFL_LZ_DICT_SIZE + sizeof(PngDecoderState));
   PngDecoderState* st = nullptr;
@@ -1381,9 +1382,17 @@ bool lakatosSavePngPal4(const char* vfsPath, int w, int h,
     return false;
   }
 
+  uint8_t* heapEncBuf = nullptr;
   PngPal4Encoder enc;
-  enc.buf = gLakatosAppRamArena;
-  enc.cap = LAKATOS_APP_DRAM_SIZE;
+  if (!lakatosIsNativeAppRunning() && !gLakatosLCodeUsesArena) {
+    enc.buf = gLakatosAppRamArena;
+    enc.cap = LAKATOS_APP_DRAM_SIZE;
+  } else {
+    heapEncBuf = (uint8_t*)malloc(LAKATOS_APP_DRAM_SIZE);
+    if (!heapEncBuf) return false;
+    enc.buf = heapEncBuf;
+    enc.cap = LAKATOS_APP_DRAM_SIZE;
+  }
 
   // 1. PNG Signature
   enc.putBytes(kPngSig, 8);
@@ -1451,6 +1460,7 @@ bool lakatosSavePngPal4(const char* vfsPath, int w, int h,
   enc.putBytes(adlerBytes, 4);
 
   if (enc.overflow) {
+    if (heapEncBuf) free(heapEncBuf);
     return false;
   }
 
@@ -1464,8 +1474,11 @@ bool lakatosSavePngPal4(const char* vfsPath, int w, int h,
   // 5. IEND Chunk
   enc.writeChunk("IEND", nullptr, 0);
   if (enc.overflow) {
+    if (heapEncBuf) free(heapEncBuf);
     return false;
   }
 
-  return lakatosFsWrite(vfsPath, enc.buf, enc.len);
+  bool ok = lakatosFsWrite(vfsPath, enc.buf, enc.len);
+  if (heapEncBuf) free(heapEncBuf);
+  return ok;
 }

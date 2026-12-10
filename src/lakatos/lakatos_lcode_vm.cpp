@@ -1203,7 +1203,8 @@ struct LCodeVM {
         return push((uint32_t)got);
       }
       case SysWsClose:
-        lakatosWsClose();
+        gLakatosLCodeUsesArena = false;
+  lakatosWsClose();
         return true;
       case SysPal4Clear: {
         uint32_t botCol = 0, topCol = 0, topRows = 0, h = 0, w = 0, bufAddr = 0;
@@ -1619,13 +1620,22 @@ bool lakatosRunLCodeApp(const LakatosAppHeader& hdr, const uint8_t* payload,
   // Place bytecode in the upper ~4.5 KB of gLakatosPngScratch (above the 11,008-byte
   // tinfl_decompressor region) when it fits, or allocate from heap otherwise.
   constexpr size_t kTinflReserved = 11008;
+  bool payloadInArena = (payload >= gLakatosAppRamArena) &&
+                        (payload + payloadLen <= gLakatosAppRamArena + LAKATOS_APP_DRAM_SIZE);
   bool codeFromScratch = (gLakatosPngScratch != nullptr) &&
                          (gLakatosPngScratchSize >= kTinflReserved + codeSize);
+  gLakatosLCodeUsesArena = false;
   if (codeFromScratch) {
     uint8_t* codeDst = gLakatosPngScratch + kTinflReserved;
     memcpy(codeDst, payload + maxMetaEnd, codeSize);
     vm->codeBuf = nullptr;
     vm->code    = codeDst;
+  } else if (payloadInArena) {
+    // Execute bytecode directly in-place from gLakatosAppRamArena (0 heap bytes!).
+    // lakatos_png.cpp checks gLakatosLCodeUsesArena so PNG calls won't overwrite it.
+    gLakatosLCodeUsesArena = true;
+    vm->codeBuf = nullptr;
+    vm->code    = payload + maxMetaEnd;
   } else {
     vm->codeBuf = (uint8_t*)malloc(codeSize);
     if (!vm->codeBuf) {
@@ -1641,6 +1651,7 @@ bool lakatosRunLCodeApp(const LakatosAppHeader& hdr, const uint8_t* payload,
   vm->codeSize = codeSize;
 
   if (vm->entryFuncIdx < 0 || vm->entryFuncIdx >= vm->funcCount) {
+    gLakatosLCodeUsesArena = false;
     if (vm->codeBuf) free(vm->codeBuf);
     free(vm->mem);
     heap_caps_free(vm);
@@ -2431,6 +2442,7 @@ bool lakatosRunLCodeApp(const LakatosAppHeader& hdr, const uint8_t* payload,
 
   if (outExitCode) *outExitCode = vm->exitCode;
 
+  gLakatosLCodeUsesArena = false;
   lakatosWsClose();
   lakatosPrefetchFree();
   if (vm->codeBuf) free(vm->codeBuf);

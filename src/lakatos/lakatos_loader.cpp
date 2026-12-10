@@ -29,6 +29,7 @@ extern "C" {
 // ---------------------------------------------------------------------------
 uint8_t gLakatosAppRamArena[LAKATOS_APP_DRAM_SIZE]
     __attribute__((section(".noinit"), aligned(0x8000), used));
+bool gLakatosLCodeUsesArena = false;
 
 uint8_t* gLakatosPngScratch     = nullptr;
 size_t   gLakatosPngScratchSize = 0;
@@ -1322,7 +1323,8 @@ static bool isAppSlotValidAndVerified(const LakatosAppHeader& slotHdr) {
   return false;
 }
 
-bool lakatosRunAppFromFile(const char* vfsPath, int* outExitCode, String* outErrMsg) {
+bool lakatosRunAppFromFile(const char* vfsPath, int* outExitCode, String* outErrMsg,
+                           bool ignoreKernelVer) {
   if (!gAppSlotPart) {
     if (outErrMsg) *outErrMsg = "app_slot partition missing";
     return false;
@@ -1354,7 +1356,8 @@ bool lakatosRunAppFromFile(const char* vfsPath, int* outExitCode, String* outErr
     if (outErrMsg) *outErrMsg = "Invalid .lapp size";
     return false;
   }
-  if (hdr.req_kernel_sec > 0 && lakatosGetKernelVersionSec() < hdr.req_kernel_sec) {
+  if (!ignoreKernelVer && hdr.req_kernel_sec > 0 &&
+      lakatosGetKernelVersionSec() < hdr.req_kernel_sec) {
     char reqBuf[48];
     snprintf(reqBuf, sizeof(reqBuf), "NEEDS_KERNEL:%lld", (long long)hdr.req_kernel_sec);
     if (outErrMsg) *outErrMsg = reqBuf;
@@ -1450,7 +1453,8 @@ bool lakatosRunAppFromFile(const char* vfsPath, int* outExitCode, String* outErr
     }
   }
 
-  if (hdr.req_kernel_sec > 0 && lakatosGetKernelVersionSec() < hdr.req_kernel_sec) {
+  if (!ignoreKernelVer && hdr.req_kernel_sec > 0 &&
+      lakatosGetKernelVersionSec() < hdr.req_kernel_sec) {
     lakatosEndAppSession();
     char reqBuf[48];
     snprintf(reqBuf, sizeof(reqBuf), "NEEDS_KERNEL:%lld", (long long)hdr.req_kernel_sec);

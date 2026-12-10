@@ -137,7 +137,7 @@ void runLakatosConfigScreen(bool startInCalibration = false);
 void runLakatosStorageScreen();
 void runLakatosUpdatesScreen();
 void runLakatosAboutScreen();
-void lakatosAutoUpgradeKernelForApp(const char* appPath, int64_t reqVer);
+bool lakatosAutoUpgradeKernelForApp(const char* appPath, int64_t reqVer);
 
 // ---------------------------------------------------------------------------
 // Unified VFS (/flash/..., /sd/..., /net/...) (implemented in lakatos_vfs.cpp)
@@ -210,6 +210,7 @@ void           lakatosPrefetchFree();
 // Fixed-Address & LCode App Loader (lakatos_loader.cpp & lakatos_lcode_vm.cpp)
 // ---------------------------------------------------------------------------
 extern uint8_t  gLakatosAppRamArena[LAKATOS_APP_DRAM_SIZE];
+extern bool     gLakatosLCodeUsesArena;
 extern uint8_t* gLakatosPngScratch;
 extern size_t   gLakatosPngScratchSize;
 bool lakatosIsNativeAppRunning();
@@ -218,7 +219,8 @@ void lakatosInvalidateAppSlotCache();
 // Stages and executes a .lapp binary from /flash/..., /sd/..., or /net/...
 // Returns to caller when the app calls os->exit(code) or returns from app_main.
 bool lakatosRunAppFromFile(const char* vfsPath, int* outExitCode = nullptr,
-                           String* outErrMsg = nullptr);
+                           String* outErrMsg = nullptr,
+                           bool ignoreKernelVer = false);
 
 // Executes a RAM-loaded LCode ("LCOD") bytecode application with zero Flash wear.
 bool lakatosRunLCodeApp(const LakatosAppHeader& hdr, const uint8_t* payload,

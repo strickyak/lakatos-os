@@ -415,8 +415,8 @@ func (b *TetherBridge) handlePcNetLine(line string) {
 			replyErr("EINVAL")
 			return
 		}
-		if reqLen > 1024 {
-			reqLen = 1024
+		if reqLen > 2048 {
+			reqLen = 2048
 		}
 		if reqLen == 0 {
 			replyOk("0 -")
@@ -602,7 +602,7 @@ func (b *TetherBridge) handlePcNetLine(line string) {
 // and @@PCNET requests, and forwards any other serial bytes to passthrough
 // (if non-nil).
 func (b *TetherBridge) ReadPortLoop(port io.Reader, passthrough io.Writer) {
-	buf := make([]byte, 1024)
+	buf := make([]byte, 4096)
 	var lineBuf bytes.Buffer
 	capturingProto := false
 	const fusePrefix = "@@FUSE"
@@ -829,10 +829,10 @@ func pushViaFuseMount(mountPoint, srcBaseName string, data []byte, vfsDest strin
 func cmdPush(args []string) {
 	fs := flag.NewFlagSet("push", flag.ExitOnError)
 	wire := fs.String("wire", "/dev/ttyUSB0", "Serial device connected to CYD (e.g. /dev/ttyUSB0 or /dev/ttyACM0)")
-	baud := fs.Uint("baud", 115200, "Serial baud rate")
+	baud := fs.Uint("baud", 921600, "Serial baud rate")
 	quiet := fs.Bool("q", false, "Suppress output on success")
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: lakat push [-wire /dev/ttyUSB0] [-baud 115200] [-q] SRC_FILEPATH... VFS_DEST\n\n")
+		fmt.Fprintf(os.Stderr, "Usage: lakat push [-wire /dev/ttyUSB0] [-baud 921600] [-q] SRC_FILEPATH... VFS_DEST\n\n")
 		fmt.Fprintf(os.Stderr, "Uploads one or more SRC_FILEPATH files from the Linux PC to VFS_DEST (/flash/..., /sd/..., or /net/...)\n")
 		fmt.Fprintf(os.Stderr, "in the Lakatos VFS.\n\n")
 		fs.PrintDefaults()
@@ -938,7 +938,7 @@ func cmdPush(args []string) {
 func cmdTether(args []string) {
 	fs := flag.NewFlagSet("tether", flag.ExitOnError)
 	wire := fs.String("wire", "/dev/ttyUSB0", "Serial device connected to CYD (e.g. /dev/ttyUSB0 or /dev/ttyACM0)")
-	baud := fs.Uint("baud", 115200, "Serial baud rate")
+	baud := fs.Uint("baud", 921600, "Serial baud rate")
 	mount := fs.String("mount", "/tmp/lakatos", "Linux FUSE mountpoint for /flash, /sd, and /net (empty to disable)")
 	pcDir := fs.String("pc", "", "Local PC directory to serve as /net over USB when CYD has '/net to PC' enabled")
 	reconnect := fs.Bool("reconnect", false, "Reconnect if the USB serial connection drops")
