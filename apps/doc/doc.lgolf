@@ -1,0 +1,2204 @@
+package main
+
+import "wedge"
+
+// ============================================================================
+// Lakatos On-Device Documentation Viewer (`apps/doc/doc.lgolf` -> `doc.lapp`)
+// - Strict directory tree of Hard Links (Yellow + underscored) with README.md
+//   intermediate nodes or automatic sorted directory listings when omitted
+// - Cross-tree & leaf-level Soft Links (Light Blue + underscored)
+// - Verbatim inline `code` & fenced ``` blocks (Orange on Dark Blue)
+// - Native UTF-8 APL symbol decoding & 5x8 pixel glyph rendering
+// - Clickable top breadcrumbs preserving NW [X] exit & NE Menu Wedge
+// - Clutter-free full-height viewport (y=20..239) with conditional right-hand
+//   scrollbar: smooth pixel-level thumb drag + 80%-page PgUp/PgDn arrow boxes
+// - Selectable color palettes via NE Menu Wedge (default: Dark Brown / Green)
+// ============================================================================
+
+const (
+	SCREEN_W = 320
+	SCREEN_H = 240
+
+	TOP_H  = 20
+	VIEW_Y = 20
+	VIEW_H = 220 // 20 full lines * 11 px
+
+	CELL_W = 6
+	FONT_H = 8
+	LINE_H = 11
+
+	COLS_FULL = 52 // No scrollbar: x=4..315 (312 px)
+	COLS_SB   = 50 // With scrollbar: x=3..302 (300 px)
+
+	TEXT_X_FULL = 4
+	TEXT_X_SB   = 3
+
+	SB_X        = 306
+	SB_W        = 14
+	SB_TOUCH_X  = 298 // Forgiving 22px right-edge touch zone for resistive screen
+	SB_ARROW_H  = 16
+	SB_TRACK_Y  = 36  // VIEW_Y + SB_ARROW_H
+	SB_BOT_Y    = 224 // SCREEN_H - SB_ARROW_H
+	SB_TRACK_H  = 188 // SB_BOT_Y - SB_TRACK_Y
+	PAGE_STEP   = 176 // 80% of 220px viewport height (16 lines)
+	MIN_THUMB_H = 18
+
+	MAX_RAW_DOC   = 12288
+	MAX_DOC_LINES = 180
+	ROW_STRIDE    = 52
+
+	MAX_LINKS   = 64
+	LINK_STRIDE = 64
+
+	MAX_HIST    = 16
+	HIST_STRIDE = 96
+
+	MAX_DIR_ENTS  = 48
+	FS_ENTRY_SIZE = 88
+
+	MAX_CRUMBS   = 8
+	CRUMB_STRIDE = 96
+
+	// Per-character cell styles
+	ST_NORMAL = 0
+	ST_H1     = 1
+	ST_H2     = 2
+	ST_BOLD   = 3
+	ST_CODE   = 4 // Inline `code` (orange on dark blue pill)
+	ST_CBLOCK = 5 // Fenced ``` code block (orange on full-row dark blue)
+	ST_HARD   = 6 // Hard link (yellow + 1px underline)
+	ST_SOFT   = 7 // Soft link (light blue + 1px underline)
+
+	// Per-row metadata
+	ROW_TEXT   = 0
+	ROW_BLANK  = 1
+	ROW_H1     = 2
+	ROW_HRULE  = 3
+	ROW_CBLOCK = 4
+
+	CH_BULLET = 0x92
+	NO_LINK   = 255
+
+	BACK_BTN_W = 22
+
+	NUM_PALETTES = 4
+)
+
+// Active palette colors (loaded from palTable[curPalette*8 + ...])
+var palBg int = 0x20A1
+var palBarBg int = 0x3102
+var palRule int = 0x5A24
+var palBody int = 0x9FE9
+var palHead int = 0xDFFF
+var palHard int = 0xFFE0
+var palSoft int = 0x66FF
+var palCodeFg int = 0xFD60
+var palCodeBg int = 0x0868
+var curPalette int = 0
+var palTable [36]uint16 // 4 palettes * 9 colors
+
+// Glyphs & scratch pixel buffer (18 APL glyphs 0x80..0x91 + 0x92 bullet)
+var aplGlyphBits [152]byte
+var glyphPix [48]uint16
+
+// VFS Root & Active Node State
+var docRoot [16]byte
+var curNode [96]byte // Canonical relative path: "" (root), "langs/apl", "langs/apl/functions.md"
+var curIsDir int = 1
+var scrollPx int = 0
+var maxScrollPx int = 0
+var hasScrollbar int = 0
+var activeCols int = COLS_FULL
+var textLeftX int = TEXT_X_FULL
+
+// Document Raw Buffer & Laid-Out 52-Column Cell Grid
+var rawDocBuf [12288]byte
+var rawDocLen int = 0
+var docLines int = 0
+var totalDocPx int = 0
+var rowChars [9360]byte
+var rowStyle [9360]byte
+var rowLink [9360]byte
+var rowMeta [180]byte
+var rowTopPad [180]byte
+var rowBotPad [180]byte
+var rowYOff [181]int
+
+// Active Page Links
+var linkCnt int = 0
+var linkTarget [4096]byte // 64 * 64
+var linkSoft [64]byte
+
+// Navigation History Stack (for Back)
+var histCnt int = 0
+var histNode [1536]byte // 16 * 96
+var histScroll [16]int
+
+// Breadcrumb Hitboxes in Top Bar
+var crumbCnt int = 0
+var crumbLabel [256]byte  // 8 * 32
+var crumbTarget [768]byte // 8 * 96
+var crumbX0 [8]int
+var crumbX1 [8]int
+
+// Directory Listing & Path Scratch Buffers
+var fsEntries [4224]byte // 48 * 88
+var dirSortIdx [48]int
+var statBuf [88]byte
+var vfsPath [128]byte
+var tmpPath [128]byte
+var normSegs [512]byte // 16 * 32
+var spanBuf [64]byte
+var wordCh [64]byte
+var wordSt [64]byte
+var wordLk [64]byte
+
+// Touch & Scrollbar Drag State
+var lastClickMs int = -1000
+var sbDragging int = 0
+var sbGrabOff int = 0
+var prevTouched bool = false
+
+// ============================================================================
+// Initialization: Glyphs, Palettes & Config Persistence
+// ============================================================================
+
+func initGlyphsAndPalettes() {
+	// Exact 18 APL 5x8 glyphs (0x80..0x91) from apps/apl/apl.lgolf
+	gStr := "[<<<<<<<<MF@FM<<<@<[<@<<@@@@@@@@<JMMZLLL<H@@@@?<<@D[D@<<<@>[>@<<<[MFF@@<<>[@[D<<>@D@><[<D@>@D<[<<<JMMJ<<<CIVIC<<<JQMJFM<LJUQOJ=<@JQQQJ@<<JM[MJ<<"
+	var i int
+	for i = 0; i < 144; i = i + 1 {
+		aplGlyphBits[i] = byte(int(gStr[i]) - 60)
+	}
+	// 0x92: Centered 3x3 bullet dot
+	aplGlyphBits[144] = 0
+	aplGlyphBits[145] = 0
+	aplGlyphBits[146] = 0x0E
+	aplGlyphBits[147] = 0x0E
+	aplGlyphBits[148] = 0x0E
+	aplGlyphBits[149] = 0
+	aplGlyphBits[150] = 0
+	aplGlyphBits[151] = 0
+
+	// Palette 0: Classic Dark Brown & Green (Default)
+	setPalEntry(0, 0x20A1, 0x3102, 0x5A24, 0x9FE9, 0xDFFF, 0xFFE0, 0x66FF, 0xFD60, 0x0868)
+	// Palette 1: Amber CRT
+	setPalEntry(1, 0x1860, 0x2901, 0x5222, 0xFD20, 0xFFF2, 0xFFE0, 0x07FF, 0x87F0, 0x000F)
+	// Palette 2: Midnight Slate
+	setPalEntry(2, 0x0842, 0x10A4, 0x39E7, 0xB7F6, 0xFFFF, 0xFFE0, 0x7E7F, 0xFD60, 0x1806)
+	// Palette 3: Warm Parchment
+	setPalEntry(3, 0xEF39, 0xD654, 0x9CD1, 0x0260, 0x01A0, 0x79E0, 0x0196, 0x8940, 0xD6BA)
+}
+
+func setPalEntry(idx int, bg int, bar int, rule int, body int, head int, hard int, soft int, cfg int, cbg int) {
+	base := idx * 9
+	palTable[base+0] = uint16(bg)
+	palTable[base+1] = uint16(bar)
+	palTable[base+2] = uint16(rule)
+	palTable[base+3] = uint16(body)
+	palTable[base+4] = uint16(head)
+	palTable[base+5] = uint16(hard)
+	palTable[base+6] = uint16(soft)
+	palTable[base+7] = uint16(cfg)
+	palTable[base+8] = uint16(cbg)
+}
+
+func applyPalette(idx int) {
+	if idx < 0 || idx >= NUM_PALETTES {
+		idx = 0
+	}
+	curPalette = idx
+	base := idx * 9
+	palBg = int(palTable[base+0])
+	palBarBg = int(palTable[base+1])
+	palRule = int(palTable[base+2])
+	palBody = int(palTable[base+3])
+	palHead = int(palTable[base+4])
+	palHard = int(palTable[base+5])
+	palSoft = int(palTable[base+6])
+	palCodeFg = int(palTable[base+7])
+	palCodeBg = int(palTable[base+8])
+}
+
+func paletteName(idx int) string {
+	if idx == 1 {
+		return "Amber CRT"
+	}
+	if idx == 2 {
+		return "Midnight Slate"
+	}
+	if idx == 3 {
+		return "Parchment"
+	}
+	return "Classic Brown"
+}
+
+func loadPaletteConfig() {
+	var b [4]byte
+	if fs_read("/flash/etc/doc.cfg", 0, int(&b[0]), 2) >= 1 {
+		p := int(b[0]) - '0'
+		if p >= 0 && p < NUM_PALETTES {
+			applyPalette(p)
+		}
+	}
+}
+
+func savePaletteConfig() {
+	var b [4]byte
+	b[0] = byte('0' + curPalette)
+	b[1] = '\n'
+	fs_mkdir("/flash/etc", 1)
+	fs_write("/flash/etc/doc.cfg", int(&b[0]), 2)
+}
+
+// ============================================================================
+// Low-Level C-String & Path Helpers
+// ============================================================================
+
+func cLen(addr int, cap int) int {
+	n := 0
+	for n < cap && peek1(addr+n) != 0 {
+		n = n + 1
+	}
+	return n
+}
+
+func copyCStr(dst int, src int, cap int) int {
+	i := 0
+	for i < cap-1 {
+		ch := peek1(src + i)
+		if ch == 0 {
+			break
+		}
+		poke1(dst+i, ch)
+		i = i + 1
+	}
+	poke1(dst+i, 0)
+	return i
+}
+
+func setStr(dst int, s string, cap int) int {
+	n := len(s)
+	if n >= cap {
+		n = cap - 1
+	}
+	var i int
+	for i = 0; i < n; i = i + 1 {
+		poke1(dst+i, int(s[i]))
+	}
+	poke1(dst+n, 0)
+	return n
+}
+
+func appendStr(dst int, pos int, s string, cap int) int {
+	var i int
+	n := len(s)
+	for i = 0; i < n && pos < cap-1; i = i + 1 {
+		poke1(dst+pos, int(s[i]))
+		pos = pos + 1
+	}
+	poke1(dst+pos, 0)
+	return pos
+}
+
+func appendCStr(dst int, pos int, src int, cap int) int {
+	i := 0
+	for pos < cap-1 {
+		ch := peek1(src + i)
+		if ch == 0 {
+			break
+		}
+		poke1(dst+pos, ch)
+		pos = pos + 1
+		i = i + 1
+	}
+	poke1(dst+pos, 0)
+	return pos
+}
+
+func appendByte(dst int, pos int, ch int, cap int) int {
+	if pos < cap-1 {
+		poke1(dst+pos, ch)
+		pos = pos + 1
+	}
+	poke1(dst+pos, 0)
+	return pos
+}
+
+func toLowerCh(ch int) int {
+	if ch >= 'A' && ch <= 'Z' {
+		return ch + 32
+	}
+	return ch
+}
+
+func cstrCaseCmp(a int, b int) int {
+	i := 0
+	for {
+		ca := toLowerCh(peek1(a + i))
+		cb := toLowerCh(peek1(b + i))
+		if ca != cb {
+			return ca - cb
+		}
+		if ca == 0 {
+			return 0
+		}
+		i = i + 1
+	}
+}
+
+func endsWithReadmeMd(addr int, ln int) int {
+	if ln < 9 {
+		return 0
+	}
+	base := addr + ln - 9
+	if ln > 9 && peek1(base-1) != '/' {
+		return 0
+	}
+	ref := "readme.md"
+	var i int
+	for i = 0; i < 9; i = i + 1 {
+		if toLowerCh(peek1(base+i)) != int(ref[i]) {
+			return 0
+		}
+	}
+	return 1
+}
+
+func endsWithMd(addr int, ln int) int {
+	if ln >= 3 && peek1(addr+ln-3) == '.' && toLowerCh(peek1(addr+ln-2)) == 'm' && toLowerCh(peek1(addr+ln-1)) == 'd' {
+		return 1
+	}
+	return 0
+}
+
+func discoverDocRoot() {
+	if fs_stat("/sd/doc", int(&statBuf[0])) != 0 && peek1(int(&statBuf[80])) != 0 {
+		setStr(int(&docRoot[0]), "/sd/doc", 16)
+		return
+	}
+	if fs_stat("/net/doc", int(&statBuf[0])) != 0 && peek1(int(&statBuf[80])) != 0 {
+		setStr(int(&docRoot[0]), "/net/doc", 16)
+		return
+	}
+	if fs_stat("/flash/doc", int(&statBuf[0])) != 0 && peek1(int(&statBuf[80])) != 0 {
+		setStr(int(&docRoot[0]), "/flash/doc", 16)
+		return
+	}
+	setStr(int(&docRoot[0]), "/sd/doc", 16)
+}
+
+func buildVfsPath(relAddr int, outAddr int, cap int) int {
+	pos := copyCStr(outAddr, int(&docRoot[0]), cap)
+	if peek1(relAddr) != 0 {
+		pos = appendByte(outAddr, pos, '/', cap)
+		pos = appendCStr(outAddr, pos, relAddr, cap)
+	}
+	return pos
+}
+
+// Normalizes baseDir + "/" + relAddr into outAddr (doc-root-relative, no leading '/'),
+// collapsing '.', '..', and trailing '/README.md'.
+func normalizeRelDocPath(baseDirAddr int, rawAddr int, outAddr int, cap int) int {
+	segCnt := 0
+	var i int
+	var ch int
+	var sLen int
+
+	p := 0
+	for peek1(rawAddr+p) == ' ' {
+		p = p + 1
+	}
+	if peek1(rawAddr+p) == '~' {
+		p = p + 1
+	}
+
+	if peek1(rawAddr+p) != '/' {
+		// Seed segments from baseDirAddr
+		i = 0
+		for peek1(baseDirAddr+i) != 0 {
+			for peek1(baseDirAddr+i) == '/' {
+				i = i + 1
+			}
+			if peek1(baseDirAddr+i) == 0 {
+				break
+			}
+			sLen = 0
+			for peek1(baseDirAddr+i) != 0 && peek1(baseDirAddr+i) != '/' {
+				if segCnt < 16 && sLen < 31 {
+					poke1(int(&normSegs[segCnt*32+sLen]), peek1(baseDirAddr+i))
+					sLen = sLen + 1
+				}
+				i = i + 1
+			}
+			if segCnt < 16 && sLen > 0 {
+				poke1(int(&normSegs[segCnt*32+sLen]), 0)
+				segCnt = segCnt + 1
+			}
+		}
+	}
+
+	endP := cLen(rawAddr, 128)
+	for endP > p && peek1(rawAddr+endP-1) == ' ' {
+		endP = endP - 1
+	}
+
+	i = p
+	for i < endP {
+		for i < endP && peek1(rawAddr+i) == '/' {
+			i = i + 1
+		}
+		if i >= endP {
+			break
+		}
+		var segTmp [32]byte
+		sLen = 0
+		for i < endP && peek1(rawAddr+i) != '/' && peek1(rawAddr+i) != '#' {
+			if sLen < 31 {
+				segTmp[sLen] = byte(peek1(rawAddr + i))
+				sLen = sLen + 1
+			}
+			i = i + 1
+		}
+		segTmp[sLen] = 0
+		if peek1(rawAddr+i) == '#' {
+			break
+		}
+		if sLen == 1 && segTmp[0] == '.' {
+			// no-op
+		} else if sLen == 2 && segTmp[0] == '.' && segTmp[1] == '.' {
+			if segCnt > 0 {
+				segCnt = segCnt - 1
+			}
+		} else if sLen > 0 && segCnt < 16 {
+			copyCStr(int(&normSegs[segCnt*32]), int(&segTmp[0]), 32)
+			segCnt = segCnt + 1
+		}
+	}
+
+	if segCnt > 0 && endsWithReadmeMd(int(&normSegs[(segCnt-1)*32]), cLen(int(&normSegs[(segCnt-1)*32]), 32)) != 0 {
+		segCnt = segCnt - 1
+	}
+
+	pos := 0
+	poke1(outAddr, 0)
+	for i = 0; i < segCnt; i = i + 1 {
+		if i > 0 {
+			pos = appendByte(outAddr, pos, '/', cap)
+		}
+		ch = int(&normSegs[i*32])
+		pos = appendCStr(outAddr, pos, ch, cap)
+	}
+	return pos
+}
+
+// Determines if rawTargetAddr is a strict-tree Hard Link (returns 0) or Soft Link (returns 1).
+func isLinkSoft(rawAddr int) int {
+	if curIsDir == 0 {
+		return 1
+	}
+	p := 0
+	for peek1(rawAddr+p) == ' ' {
+		p = p + 1
+	}
+	endP := cLen(rawAddr, 128)
+	for endP > p && peek1(rawAddr+endP-1) == ' ' {
+		endP = endP - 1
+	}
+	if endP <= p {
+		return 1
+	}
+	ch0 := peek1(rawAddr + p)
+	if ch0 == '~' || ch0 == '/' || ch0 == '.' {
+		return 1
+	}
+	// Strip optional trailing "/README.md" or "/"
+	ln := endP - p
+	if endsWithReadmeMd(rawAddr+p, ln) != 0 {
+		if ln == 9 {
+			return 1
+		}
+		endP = endP - 10
+	} else if peek1(rawAddr+endP-1) == '/' {
+		endP = endP - 1
+	}
+	if endP <= p {
+		return 1
+	}
+	var i int
+	for i = p; i < endP; i = i + 1 {
+		if peek1(rawAddr+i) == '/' {
+			return 1
+		}
+	}
+	return 0
+}
+
+func currentParentDir(outAddr int, cap int) {
+	if curIsDir != 0 {
+		copyCStr(outAddr, int(&curNode[0]), cap)
+		return
+	}
+	ln := cLen(int(&curNode[0]), 96)
+	lastSlash := -1
+	var i int
+	for i = 0; i < ln; i = i + 1 {
+		if curNode[i] == '/' {
+			lastSlash = i
+		}
+	}
+	if lastSlash <= 0 {
+		poke1(outAddr, 0)
+		return
+	}
+	if lastSlash >= cap {
+		lastSlash = cap - 1
+	}
+	memcpy(outAddr, int(&curNode[0]), lastSlash)
+	poke1(outAddr+lastSlash, 0)
+}
+
+// ============================================================================
+// UTF-8 Decoder (ASCII + 17 APL Symbols + Common Markdown Punctuation)
+// ============================================================================
+
+func decodeUtf8At(addr int, pos int, lim int) (int, int) {
+	b0 := peek1(addr + pos)
+	if b0 < 0x80 {
+		return b0, 1
+	}
+	if pos+1 < lim {
+		b1 := peek1(addr + pos + 1)
+		if b0 == 0xC2 && b1 == 0xAF {
+			return 0x80, 2 // ¯
+		}
+		if b0 == 0xC3 {
+			if b1 == 0x97 {
+				return 0x81, 2 // ×
+			}
+			if b1 == 0xB7 {
+				return 0x82, 2 // ÷
+			}
+		}
+	}
+	if b0 == 0xE2 && pos+2 < lim {
+		b1 := peek1(addr + pos + 1)
+		b2 := peek1(addr + pos + 2)
+		if b1 == 0x88 {
+			if b2 == 0xA3 {
+				return 0x83, 3 // ∣
+			}
+			if b2 == 0x87 {
+				return 0x88, 3 // ∇
+			}
+			if b2 == 0x98 {
+				return 0x8C, 3 // ∘
+			}
+			if b2 == 0x92 {
+				return '-', 3 // − minus
+			}
+		} else if b1 == 0x8D {
+			if b2 == 0xB4 {
+				return 0x84, 3 // ⍴
+			}
+			if b2 == 0xB3 {
+				return 0x85, 3 // ⍳
+			}
+			if b2 == 0x9D {
+				return 0x8E, 3 // ⍝
+			}
+			if b2 == 0x89 {
+				return 0x8F, 3 // ⍉
+			}
+		} else if b1 == 0x86 {
+			if b2 == 0x90 {
+				return 0x86, 3 // ←
+			}
+			if b2 == 0x92 {
+				return 0x87, 3 // →
+			}
+		} else if b1 == 0x89 {
+			if b2 == 0xA0 {
+				return 0x89, 3 // ≠
+			}
+			if b2 == 0xA4 {
+				return 0x8A, 3 // ≤
+			}
+			if b2 == 0xA5 {
+				return 0x8B, 3 // ≥
+			}
+		} else if b1 == 0x8C {
+			if b2 == 0xAB {
+				return 0x8D, 3 // ⌫
+			}
+			if b2 == 0xBD {
+				return 0x90, 3 // ⌽
+			}
+		} else if b1 == 0x8A && b2 == 0x96 {
+			return 0x91, 3 // ⊖
+		} else if b1 == 0x80 {
+			if b2 == 0xA2 {
+				return CH_BULLET, 3 // •
+			}
+			if b2 == 0x93 || b2 == 0x94 {
+				return '-', 3 // – —
+			}
+			if b2 == 0x98 || b2 == 0x99 {
+				return '\'', 3
+			}
+			if b2 == 0x9C || b2 == 0x9D {
+				return '"', 3
+			}
+		}
+		return '?', 3
+	}
+	if (b0 & 0xE0) == 0xC0 {
+		return '?', 2
+	}
+	if (b0 & 0xF0) == 0xE0 {
+		return '?', 3
+	}
+	return '?', 4
+}
+
+// ============================================================================
+// Simplified Markdown Parser & Word-Wrapping Cell-Grid Layout Engine
+// ============================================================================
+
+func clearDocRow(r int, meta int, fillSt int) {
+	if r < 0 || r >= MAX_DOC_LINES {
+		return
+	}
+	rowMeta[r] = byte(meta)
+	base := r * ROW_STRIDE
+	memset(int(&rowChars[base]), ' ', ROW_STRIDE)
+	memset(int(&rowStyle[base]), fillSt, ROW_STRIDE)
+	memset(int(&rowLink[base]), 0xFF, ROW_STRIDE)
+}
+
+func allocDocLink(rawTargetAddr int) int {
+	if linkCnt >= MAX_LINKS {
+		return NO_LINK
+	}
+	var parentDir [96]byte
+	currentParentDir(int(&parentDir[0]), 96)
+	soft := isLinkSoft(rawTargetAddr)
+	normalizeRelDocPath(int(&parentDir[0]), rawTargetAddr, int(&linkTarget[linkCnt*LINK_STRIDE]), LINK_STRIDE)
+	linkSoft[linkCnt] = byte(soft)
+	idx := linkCnt
+	linkCnt = linkCnt + 1
+	return idx
+}
+
+func layoutRawMarkdown(cols int) {
+	docLines = 0
+	linkCnt = 0
+
+	pos := 0
+	inCodeBlock := 0
+	paraOpen := 0
+	curCol := 0
+	hangIndent := 0
+	lineSt := ST_NORMAL
+
+	var lineStart int
+	var lineEnd int
+	var p int
+	var k int
+	var ch int
+	var adv int
+
+	for pos < rawDocLen && docLines < MAX_DOC_LINES {
+		lineStart = pos
+		for pos < rawDocLen && rawDocBuf[pos] != '\n' {
+			pos = pos + 1
+		}
+		lineEnd = pos
+		if lineEnd > lineStart && rawDocBuf[lineEnd-1] == '\r' {
+			lineEnd = lineEnd - 1
+		}
+		if pos < rawDocLen && rawDocBuf[pos] == '\n' {
+			pos = pos + 1
+		}
+
+		// Check fenced code block ```
+		p = lineStart
+		for p < lineEnd && rawDocBuf[p] == ' ' {
+			p = p + 1
+		}
+		if p+2 < lineEnd && rawDocBuf[p] == '`' && rawDocBuf[p+1] == '`' && rawDocBuf[p+2] == '`' {
+			if paraOpen != 0 {
+				docLines = docLines + 1
+				paraOpen = 0
+			}
+			if inCodeBlock == 0 {
+				inCodeBlock = 1
+			} else {
+				inCodeBlock = 0
+			}
+			continue
+		}
+
+		if inCodeBlock != 0 {
+			if docLines >= MAX_DOC_LINES {
+				break
+			}
+			clearDocRow(docLines, ROW_CBLOCK, ST_CBLOCK)
+			curCol = 0
+			p = lineStart
+			for p < lineEnd {
+				if rawDocBuf[p] == '\t' {
+					p = p + 1
+					for k = 0; k < 2 && curCol < cols; k = k + 1 {
+						rowChars[docLines*ROW_STRIDE+curCol] = ' '
+						curCol = curCol + 1
+					}
+					continue
+				}
+				ch, adv = decodeUtf8At(int(&rawDocBuf[0]), p, lineEnd)
+				p = p + adv
+				if curCol >= cols {
+					docLines = docLines + 1
+					if docLines >= MAX_DOC_LINES {
+						break
+					}
+					clearDocRow(docLines, ROW_CBLOCK, ST_CBLOCK)
+					curCol = 0
+				}
+				rowChars[docLines*ROW_STRIDE+curCol] = byte(ch)
+				curCol = curCol + 1
+			}
+			if docLines < MAX_DOC_LINES {
+				docLines = docLines + 1
+			}
+			continue
+		}
+
+		// Blank line ends active paragraph and adds 1 blank separator row (avoiding leading blank)
+		if p >= lineEnd {
+			if paraOpen != 0 {
+				docLines = docLines + 1
+				paraOpen = 0
+			}
+			if docLines > 0 && docLines < MAX_DOC_LINES && rowMeta[docLines-1] != ROW_BLANK {
+				clearDocRow(docLines, ROW_BLANK, ST_NORMAL)
+				docLines = docLines + 1
+			}
+			continue
+		}
+
+		// Horizontal rule: --- or ***
+		if p+2 < lineEnd && ((rawDocBuf[p] == '-' && rawDocBuf[p+1] == '-' && rawDocBuf[p+2] == '-') ||
+			(rawDocBuf[p] == '*' && rawDocBuf[p+1] == '*' && rawDocBuf[p+2] == '*')) {
+			k = p + 3
+			for k < lineEnd && (rawDocBuf[k] == '-' || rawDocBuf[k] == '*' || rawDocBuf[k] == ' ') {
+				k = k + 1
+			}
+			if k >= lineEnd {
+				if paraOpen != 0 {
+					docLines = docLines + 1
+					paraOpen = 0
+				}
+				if docLines < MAX_DOC_LINES {
+					clearDocRow(docLines, ROW_HRULE, ST_NORMAL)
+					docLines = docLines + 1
+				}
+				continue
+			}
+		}
+
+		// Heading: #, ##, ###
+		if rawDocBuf[p] == '#' {
+			if paraOpen != 0 {
+				docLines = docLines + 1
+				paraOpen = 0
+			}
+			hLvl := 0
+			for p < lineEnd && rawDocBuf[p] == '#' {
+				hLvl = hLvl + 1
+				p = p + 1
+			}
+			for p < lineEnd && rawDocBuf[p] == ' ' {
+				p = p + 1
+			}
+			if docLines >= MAX_DOC_LINES {
+				break
+			}
+			hSt := ST_H2
+			hMeta := ROW_TEXT
+			if hLvl == 1 {
+				hSt = ST_H1
+				hMeta = ROW_H1
+			}
+			clearDocRow(docLines, hMeta, ST_NORMAL)
+			wrapInlineSpanToRows(p, lineEnd, cols, 0, hSt, hMeta)
+			paraOpen = 0
+			continue
+		}
+
+		// Bullet item: "- " or "* "
+		if (rawDocBuf[p] == '-' || rawDocBuf[p] == '*') && p+1 < lineEnd && rawDocBuf[p+1] == ' ' {
+			if paraOpen != 0 {
+				docLines = docLines + 1
+				paraOpen = 0
+			}
+			if docLines >= MAX_DOC_LINES {
+				break
+			}
+			clearDocRow(docLines, ROW_TEXT, ST_NORMAL)
+			rowChars[docLines*ROW_STRIDE+0] = CH_BULLET
+			rowStyle[docLines*ROW_STRIDE+0] = ST_BOLD
+			p = p + 2
+			for p < lineEnd && rawDocBuf[p] == ' ' {
+				p = p + 1
+			}
+			curCol = 2
+			hangIndent = 2
+			lineSt = ST_NORMAL
+			paraOpen = 1
+			curCol = appendInlineTokens(p, lineEnd, cols, curCol, hangIndent, lineSt)
+			// Bullet items end at newline unless next line is explicitly indented continuation
+			if paraOpen != 0 {
+				docLines = docLines + 1
+				paraOpen = 0
+			}
+			continue
+		}
+
+		// Numbered list item: "1. " .. "9. "
+		if rawDocBuf[p] >= '0' && rawDocBuf[p] <= '9' && p+2 < lineEnd && rawDocBuf[p+1] == '.' && rawDocBuf[p+2] == ' ' {
+			if paraOpen != 0 {
+				docLines = docLines + 1
+				paraOpen = 0
+			}
+			if docLines >= MAX_DOC_LINES {
+				break
+			}
+			clearDocRow(docLines, ROW_TEXT, ST_NORMAL)
+			rowChars[docLines*ROW_STRIDE+0] = rawDocBuf[p]
+			rowChars[docLines*ROW_STRIDE+1] = '.'
+			rowStyle[docLines*ROW_STRIDE+0] = ST_BOLD
+			rowStyle[docLines*ROW_STRIDE+1] = ST_BOLD
+			p = p + 3
+			for p < lineEnd && rawDocBuf[p] == ' ' {
+				p = p + 1
+			}
+			curCol = 3
+			hangIndent = 3
+			lineSt = ST_NORMAL
+			paraOpen = 1
+			curCol = appendInlineTokens(p, lineEnd, cols, curCol, hangIndent, lineSt)
+			if paraOpen != 0 {
+				docLines = docLines + 1
+				paraOpen = 0
+			}
+			continue
+		}
+
+		// Regular paragraph text (joins consecutive non-blank lines)
+		if paraOpen == 0 {
+			if docLines >= MAX_DOC_LINES {
+				break
+			}
+			clearDocRow(docLines, ROW_TEXT, ST_NORMAL)
+			curCol = 0
+			hangIndent = 0
+			lineSt = ST_NORMAL
+			paraOpen = 1
+		} else {
+			if curCol > hangIndent && curCol < cols {
+				curCol = curCol + 1
+			}
+		}
+		curCol = appendInlineTokens(p, lineEnd, cols, curCol, hangIndent, lineSt)
+	}
+
+	if paraOpen != 0 && docLines < MAX_DOC_LINES {
+		docLines = docLines + 1
+	}
+	// Trim trailing blank line
+	for docLines > 1 && rowMeta[docLines-1] == ROW_BLANK {
+		docLines = docLines - 1
+	}
+	if docLines == 0 {
+		clearDocRow(0, ROW_BLANK, ST_NORMAL)
+		docLines = 1
+	}
+	computeRowMetrics(cols)
+}
+
+func rowHasAnyLink(r int, cols int) int {
+	base := r * ROW_STRIDE
+	var c int
+	for c = 0; c < cols; c = c + 1 {
+		if int(rowLink[base+c]) != NO_LINK {
+			return 1
+		}
+	}
+	return 0
+}
+
+func computeRowMetrics(cols int) {
+	var r int
+	for r = 0; r < docLines; r = r + 1 {
+		rowTopPad[r] = 0
+		rowBotPad[r] = 0
+	}
+	for r = 0; r < docLines; r = r + 1 {
+		if rowHasAnyLink(r, cols) != 0 {
+			// Quarter-line (3px) above link row
+			if r > 0 {
+				rowTopPad[r] = 3
+			}
+			// Quarter-line (3px) below link row (or below its wrapped bullet tail)
+			tail := r
+			for tail+1 < docLines && rowMeta[tail+1] == ROW_TEXT &&
+				rowChars[(tail+1)*ROW_STRIDE] == ' ' && rowHasAnyLink(tail+1, cols) == 0 {
+				tail = tail + 1
+			}
+			rowBotPad[tail] = 3
+		}
+	}
+	y := 0
+	for r = 0; r < docLines; r = r + 1 {
+		rowYOff[r] = y
+		y = y + LINE_H + int(rowTopPad[r]) + int(rowBotPad[r])
+	}
+	rowYOff[docLines] = y
+	totalDocPx = y
+}
+
+func wrapInlineSpanToRows(p int, lineEnd int, cols int, indent int, baseSt int, meta int) {
+	appendInlineTokens(p, lineEnd, cols, indent, indent, baseSt)
+	rowMeta[docLines] = byte(meta)
+	if docLines < MAX_DOC_LINES {
+		docLines = docLines + 1
+	}
+}
+
+func emitWordToken(wLen int, cols int, curCol int, indent int) int {
+	if wLen <= 0 || docLines >= MAX_DOC_LINES {
+		return curCol
+	}
+	if curCol > indent && curCol+wLen > cols && wLen <= cols-indent {
+		docLines = docLines + 1
+		if docLines >= MAX_DOC_LINES {
+			return curCol
+		}
+		clearDocRow(docLines, ROW_TEXT, ST_NORMAL)
+		curCol = indent
+	}
+	var i int
+	for i = 0; i < wLen; i = i + 1 {
+		if curCol >= cols {
+			docLines = docLines + 1
+			if docLines >= MAX_DOC_LINES {
+				return curCol
+			}
+			clearDocRow(docLines, ROW_TEXT, ST_NORMAL)
+			curCol = indent
+		}
+		base := docLines*ROW_STRIDE + curCol
+		rowChars[base] = wordCh[i]
+		rowStyle[base] = wordSt[i]
+		rowLink[base] = wordLk[i]
+		curCol = curCol + 1
+	}
+	return curCol
+}
+
+func appendInlineTokens(p int, lineEnd int, cols int, curCol int, indent int, baseSt int) int {
+	boldOn := 0
+	var wLen int
+	var ch int
+	var adv int
+	var q int
+	var r int
+
+	for p < lineEnd && docLines < MAX_DOC_LINES {
+		// Skip spaces (emitting single inter-word space when not at start of line)
+		if rawDocBuf[p] == ' ' || rawDocBuf[p] == '\t' {
+			for p < lineEnd && (rawDocBuf[p] == ' ' || rawDocBuf[p] == '\t') {
+				p = p + 1
+			}
+			if curCol > indent && curCol < cols {
+				curCol = curCol + 1
+			}
+			continue
+		}
+
+		// Inline verbatim `code` -> kept together as an orange-on-dark-blue pill if <= cols-indent
+		if rawDocBuf[p] == '`' {
+			q = p + 1
+			for q < lineEnd && rawDocBuf[q] != '`' {
+				q = q + 1
+			}
+			if q < lineEnd && q > p+1 {
+				wLen = 0
+				r = p + 1
+				for r < q && wLen < 62 {
+					ch, adv = decodeUtf8At(int(&rawDocBuf[0]), r, q)
+					r = r + adv
+					wordCh[wLen] = byte(ch)
+					wordSt[wLen] = ST_CODE
+					wordLk[wLen] = NO_LINK
+					wLen = wLen + 1
+				}
+				curCol = emitWordToken(wLen, cols, curCol, indent)
+				p = q + 1
+				continue
+			}
+		}
+
+		// Link [Label](target)
+		if rawDocBuf[p] == '[' {
+			q = p + 1
+			for q < lineEnd && rawDocBuf[q] != ']' {
+				q = q + 1
+			}
+			if q+1 < lineEnd && rawDocBuf[q] == ']' && rawDocBuf[q+1] == '(' {
+				r = q + 2
+				for r < lineEnd && rawDocBuf[r] != ')' {
+					r = r + 1
+				}
+				if r < lineEnd && r > q+2 {
+					var targetTmp [96]byte
+					tLen := r - (q + 2)
+					if tLen > 95 {
+						tLen = 95
+					}
+					memcpy(int(&targetTmp[0]), int(&rawDocBuf[q+2]), tLen)
+					targetTmp[tLen] = 0
+					lkIdx := allocDocLink(int(&targetTmp[0]))
+					lkSt := ST_HARD
+					if lkIdx != NO_LINK && linkSoft[lkIdx] != 0 {
+						lkSt = ST_SOFT
+					}
+					// Emit link label word-by-word so multi-word links wrap cleanly while preserving underline & lkIdx
+					lblP := p + 1
+					for lblP < q && docLines < MAX_DOC_LINES {
+						if rawDocBuf[lblP] == ' ' {
+							for lblP < q && rawDocBuf[lblP] == ' ' {
+								lblP = lblP + 1
+							}
+							if curCol > indent && curCol < cols {
+								base := docLines*ROW_STRIDE + curCol
+								rowChars[base] = ' '
+								rowStyle[base] = byte(lkSt)
+								rowLink[base] = byte(lkIdx)
+								curCol = curCol + 1
+							}
+							continue
+						}
+						wLen = 0
+						for lblP < q && rawDocBuf[lblP] != ' ' && wLen < 62 {
+							if rawDocBuf[lblP] == '`' {
+								lblP = lblP + 1
+								continue
+							}
+							ch, adv = decodeUtf8At(int(&rawDocBuf[0]), lblP, q)
+							lblP = lblP + adv
+							wordCh[wLen] = byte(ch)
+							wordSt[wLen] = byte(lkSt)
+							wordLk[wLen] = byte(lkIdx)
+							wLen = wLen + 1
+						}
+						curCol = emitWordToken(wLen, cols, curCol, indent)
+					}
+					p = r + 1
+					continue
+				}
+			}
+		}
+
+		// Collect regular word (handling **bold** / *emphasis* inline)
+		wLen = 0
+		for p < lineEnd && rawDocBuf[p] != ' ' && rawDocBuf[p] != '\t' && rawDocBuf[p] != '`' && wLen < 62 {
+			if rawDocBuf[p] == '[' && wLen > 0 {
+				break
+			}
+			if p+1 < lineEnd && rawDocBuf[p] == '*' && rawDocBuf[p+1] == '*' {
+				if boldOn == 0 {
+					boldOn = 1
+				} else {
+					boldOn = 0
+				}
+				p = p + 2
+				continue
+			}
+			if rawDocBuf[p] == '*' && (wLen == 0 || p+1 >= lineEnd || rawDocBuf[p+1] == ' ' || rawDocBuf[p+1] == '.' || rawDocBuf[p+1] == ',' || rawDocBuf[p+1] == ')') {
+				if boldOn == 0 {
+					boldOn = 1
+				} else {
+					boldOn = 0
+				}
+				p = p + 1
+				continue
+			}
+			ch, adv = decodeUtf8At(int(&rawDocBuf[0]), p, lineEnd)
+			p = p + adv
+			st := baseSt
+			if boldOn != 0 && baseSt == ST_NORMAL {
+				st = ST_BOLD
+			}
+			wordCh[wLen] = byte(ch)
+			wordSt[wLen] = byte(st)
+			wordLk[wLen] = NO_LINK
+			wLen = wLen + 1
+		}
+		if wLen == 0 && p < lineEnd {
+			// Fallback: advance 1 char so parser can never stall on unmatched '['
+			ch, adv = decodeUtf8At(int(&rawDocBuf[0]), p, lineEnd)
+			p = p + adv
+			wordCh[0] = byte(ch)
+			wordSt[0] = byte(baseSt)
+			wordLk[0] = NO_LINK
+			wLen = 1
+		}
+		curCol = emitWordToken(wLen, cols, curCol, indent)
+	}
+	return curCol
+}
+
+// ============================================================================
+// Node Loader: README.md, Auto-Sorted Directory Listing, or Leaf .md
+// ============================================================================
+
+func synthesizeSortedDirListing(dirPath []byte) {
+	n := fs_ls(dirPath, &fsEntries[0], MAX_DIR_ENTS)
+	cnt := 0
+	var i int
+	var j int
+	for i = 0; i < n && cnt < MAX_DIR_ENTS; i = i + 1 {
+		entAddr := int(&fsEntries[i*FS_ENTRY_SIZE])
+		ch0 := peek1(entAddr)
+		if ch0 == 0 || ch0 == '.' {
+			continue
+		}
+		isDir := peek1(entAddr + 80)
+		nmLen := cLen(entAddr, 64)
+		if isDir == 0 && endsWithMd(entAddr, nmLen) == 0 {
+			continue
+		}
+		if isDir == 0 && endsWithReadmeMd(entAddr, nmLen) != 0 {
+			continue
+		}
+		dirSortIdx[cnt] = i
+		cnt = cnt + 1
+	}
+
+	// Sort: directories first (alphabetical), then .md topics (alphabetical)
+	for i = 0; i < cnt-1; i = i + 1 {
+		for j = i + 1; j < cnt; j = j + 1 {
+			aIdx := int(dirSortIdx[i])
+			bIdx := int(dirSortIdx[j])
+			aAddr := int(&fsEntries[aIdx*FS_ENTRY_SIZE])
+			bAddr := int(&fsEntries[bIdx*FS_ENTRY_SIZE])
+			aDir := peek1(aAddr + 80)
+			bDir := peek1(bAddr + 80)
+			swap := 0
+			if aDir != bDir {
+				if bDir > aDir {
+					swap = 1
+				}
+			} else if cstrCaseCmp(aAddr, bAddr) > 0 {
+				swap = 1
+			}
+			if swap != 0 {
+				dirSortIdx[i] = bIdx
+				dirSortIdx[j] = aIdx
+			}
+		}
+	}
+
+	pos := appendStr(int(&rawDocBuf[0]), 0, "# ", MAX_RAW_DOC)
+	if curNode[0] == 0 {
+		pos = appendStr(int(&rawDocBuf[0]), pos, "Lakatos Documentation", MAX_RAW_DOC)
+	} else {
+		// Use last segment of curNode as directory heading
+		ln := cLen(int(&curNode[0]), 96)
+		last := 0
+		for i = 0; i < ln; i = i + 1 {
+			if curNode[i] == '/' {
+				last = i + 1
+			}
+		}
+		pos = appendCStr(int(&rawDocBuf[0]), pos, int(&curNode[last]), MAX_RAW_DOC)
+	}
+	pos = appendStr(int(&rawDocBuf[0]), pos, "\n\n", MAX_RAW_DOC)
+
+	if cnt == 0 {
+		pos = appendStr(int(&rawDocBuf[0]), pos, "(Empty documentation directory)\n", MAX_RAW_DOC)
+	} else {
+		for i = 0; i < cnt; i = i + 1 {
+			entAddr := int(&fsEntries[int(dirSortIdx[i])*FS_ENTRY_SIZE])
+			isDir := peek1(entAddr + 80)
+			nmLen := cLen(entAddr, 64)
+			pos = appendStr(int(&rawDocBuf[0]), pos, "- [", MAX_RAW_DOC)
+			if isDir != 0 {
+				pos = appendCStr(int(&rawDocBuf[0]), pos, entAddr, MAX_RAW_DOC)
+				pos = appendStr(int(&rawDocBuf[0]), pos, "/](", MAX_RAW_DOC)
+				pos = appendCStr(int(&rawDocBuf[0]), pos, entAddr, MAX_RAW_DOC)
+				pos = appendStr(int(&rawDocBuf[0]), pos, "/)\n", MAX_RAW_DOC)
+			} else {
+				// Strip .md from visible link label while targeting exact filename
+				dispLen := nmLen
+				if endsWithMd(entAddr, nmLen) != 0 {
+					dispLen = nmLen - 3
+				}
+				if pos+dispLen < MAX_RAW_DOC-16 {
+					memcpy(int(&rawDocBuf[pos]), entAddr, dispLen)
+					pos = pos + dispLen
+					poke1(int(&rawDocBuf[pos]), 0)
+				}
+				pos = appendStr(int(&rawDocBuf[0]), pos, "](", MAX_RAW_DOC)
+				pos = appendCStr(int(&rawDocBuf[0]), pos, entAddr, MAX_RAW_DOC)
+				pos = appendStr(int(&rawDocBuf[0]), pos, ")\n", MAX_RAW_DOC)
+			}
+		}
+	}
+	rawDocLen = pos
+}
+
+func readFileIntoRawBuf(filePath []byte) int {
+	if fs_stat(filePath, int(&statBuf[0])) == 0 || peek1(int(&statBuf[80])) != 0 {
+		return 0
+	}
+	off := 0
+	for off < MAX_RAW_DOC-1 {
+		want := 1024
+		if off+want > MAX_RAW_DOC-1 {
+			want = (MAX_RAW_DOC - 1) - off
+		}
+		got := fs_read(filePath, off, int(&rawDocBuf[off]), want)
+		if got <= 0 {
+			break
+		}
+		off = off + got
+	}
+	rawDocBuf[off] = 0
+	rawDocLen = off
+	return 1
+}
+
+func rebuildBreadcrumbs() {
+	crumbCnt = 0
+	setStr(int(&crumbLabel[0]), "doc", 32)
+	poke1(int(&crumbTarget[0]), 0)
+	crumbCnt = 1
+
+	ln := cLen(int(&curNode[0]), 96)
+	if ln == 0 {
+		return
+	}
+	i := 0
+	for i < ln && crumbCnt < MAX_CRUMBS {
+		for i < ln && curNode[i] == '/' {
+			i = i + 1
+		}
+		if i >= ln {
+			break
+		}
+		start := i
+		for i < ln && curNode[i] != '/' {
+			i = i + 1
+		}
+		segLen := i - start
+		// Target path is curNode[0..i]
+		tLen := i
+		if tLen > 95 {
+			tLen = 95
+		}
+		memcpy(int(&crumbTarget[crumbCnt*CRUMB_STRIDE]), int(&curNode[0]), tLen)
+		poke1(int(&crumbTarget[crumbCnt*CRUMB_STRIDE+tLen]), 0)
+
+		// Display label strips trailing ".md" on leaf
+		dispLen := segLen
+		if i == ln && curIsDir == 0 && endsWithMd(int(&curNode[start]), segLen) != 0 {
+			dispLen = segLen - 3
+		}
+		if dispLen > 31 {
+			dispLen = 31
+		}
+		memcpy(int(&crumbLabel[crumbCnt*32]), int(&curNode[start]), dispLen)
+		poke1(int(&crumbLabel[crumbCnt*32+dispLen]), 0)
+		crumbCnt = crumbCnt + 1
+	}
+}
+
+func loadDocNode(relTargetAddr int, restoreScroll int) {
+	var cand [96]byte
+	ln := copyCStr(int(&cand[0]), relTargetAddr, 96)
+	if endsWithReadmeMd(int(&cand[0]), ln) != 0 {
+		if ln <= 9 {
+			cand[0] = 0
+		} else {
+			cand[ln-10] = 0
+		}
+		ln = cLen(int(&cand[0]), 96)
+	}
+
+	vLen := buildVfsPath(int(&cand[0]), int(&vfsPath[0]), 128)
+	found := 0
+	if fs_stat(vfsPath[0:vLen], int(&statBuf[0])) != 0 {
+		if peek1(int(&statBuf[80])) != 0 {
+			curIsDir = 1
+			copyCStr(int(&curNode[0]), int(&cand[0]), 96)
+			// Check <dir>/README.md first
+			p := copyCStr(int(&tmpPath[0]), int(&vfsPath[0]), 128)
+			tLen := appendStr(int(&tmpPath[0]), p, "/README.md", 128)
+			if readFileIntoRawBuf(tmpPath[0:tLen]) == 0 {
+				synthesizeSortedDirListing(vfsPath[0:vLen])
+			}
+			found = 1
+		} else {
+			curIsDir = 0
+			copyCStr(int(&curNode[0]), int(&cand[0]), 96)
+			if readFileIntoRawBuf(vfsPath[0:vLen]) != 0 {
+				found = 1
+			}
+		}
+	} else if endsWithMd(int(&cand[0]), ln) == 0 {
+		// Try appending ".md"
+		p := copyCStr(int(&tmpPath[0]), int(&vfsPath[0]), 128)
+		tLen := appendStr(int(&tmpPath[0]), p, ".md", 128)
+		if readFileIntoRawBuf(tmpPath[0:tLen]) != 0 {
+			curIsDir = 0
+			p = copyCStr(int(&curNode[0]), int(&cand[0]), 96)
+			appendStr(int(&curNode[0]), p, ".md", 96)
+			found = 1
+		}
+	}
+
+	if found == 0 {
+		curIsDir = 0
+		copyCStr(int(&curNode[0]), int(&cand[0]), 96)
+		p := appendStr(int(&rawDocBuf[0]), 0, "# Document Not Found\n\nCould not open `", MAX_RAW_DOC)
+		p = appendCStr(int(&rawDocBuf[0]), p, int(&vfsPath[0]), MAX_RAW_DOC)
+		p = appendStr(int(&rawDocBuf[0]), p, "`.\n\nPush the documentation tree from your PC:\n```\n./build/lakat push cyddoc/ /sd/doc/\n```\n\nReturn to [Doc Root](/).\n", MAX_RAW_DOC)
+		rawDocLen = p
+	}
+
+	rebuildBreadcrumbs()
+
+	// Layout pass 1 at full 52 columns; if totalDocPx > VIEW_H, re-layout at 50 columns for scrollbar
+	layoutRawMarkdown(COLS_FULL)
+	if totalDocPx <= VIEW_H {
+		hasScrollbar = 0
+		activeCols = COLS_FULL
+		textLeftX = TEXT_X_FULL
+		maxScrollPx = 0
+		scrollPx = 0
+	} else {
+		layoutRawMarkdown(COLS_SB)
+		hasScrollbar = 1
+		activeCols = COLS_SB
+		textLeftX = TEXT_X_SB
+		maxScrollPx = totalDocPx - VIEW_H
+		if maxScrollPx < 0 {
+			maxScrollPx = 0
+		}
+		scrollPx = restoreScroll
+		if scrollPx < 0 {
+			scrollPx = 0
+		}
+		if scrollPx > maxScrollPx {
+			scrollPx = maxScrollPx
+		}
+	}
+}
+
+func navigateTo(relTargetAddr int, recordHist int) {
+	if recordHist != 0 && histCnt < MAX_HIST {
+		copyCStr(int(&histNode[histCnt*HIST_STRIDE]), int(&curNode[0]), HIST_STRIDE)
+		histScroll[histCnt] = scrollPx
+		histCnt = histCnt + 1
+	}
+	loadDocNode(relTargetAddr, 0)
+	drawFullScreen()
+	os_delay_ms(220)
+}
+
+func navigateBack() {
+	if histCnt <= 0 {
+		return
+	}
+	histCnt = histCnt - 1
+	var prev [96]byte
+	copyCStr(int(&prev[0]), int(&histNode[histCnt*HIST_STRIDE]), 96)
+	sc := int(histScroll[histCnt])
+	loadDocNode(int(&prev[0]), sc)
+	drawFullScreen()
+	os_delay_ms(220)
+}
+
+// ============================================================================
+// Flicker-Free Renderer: Top Breadcrumbs, Body Rows & Right-Hand Scrollbar
+// ============================================================================
+
+func fillClippedViewRect(x int, y int, w int, h int, color int) {
+	if w <= 0 || h <= 0 {
+		return
+	}
+	if y < VIEW_Y {
+		h = h - (VIEW_Y - y)
+		y = VIEW_Y
+	}
+	if y+h > SCREEN_H {
+		h = SCREEN_H - y
+	}
+	if h > 0 {
+		tft_fill_rect(x, y, w, h, color)
+	}
+}
+
+func drawCustomGlyphClipped(x int, y int, ch int, fg int, bg int) {
+	idx := ch - 0x80
+	if idx < 0 || idx > 18 {
+		return
+	}
+	r0 := 0
+	r1 := 8
+	if y < VIEW_Y {
+		r0 = VIEW_Y - y
+	}
+	if y+r1 > SCREEN_H {
+		r1 = SCREEN_H - y
+	}
+	if r0 >= r1 {
+		return
+	}
+	var r int
+	var c int
+	out := 0
+	for r = r0; r < r1; r = r + 1 {
+		bits := int(aplGlyphBits[idx*8+r])
+		for c = 0; c < 6; c = c + 1 {
+			col := uint16(bg)
+			if c < 5 && ((bits>>uint(4-c))&1) != 0 {
+				col = uint16(fg)
+			}
+			glyphPix[out] = col
+			out = out + 1
+		}
+	}
+	tft_push_rgb565(x, y+r0, 6, r1-r0, int(&glyphPix[0]))
+}
+
+func styleColors(st int, rowKind int) (int, int) {
+	rowBg := palBg
+	if rowKind == ROW_CBLOCK {
+		rowBg = palCodeBg
+	}
+	if st == ST_H1 || st == ST_H2 || st == ST_BOLD {
+		return palHead, rowBg
+	}
+	if st == ST_CODE || st == ST_CBLOCK {
+		return palCodeFg, palCodeBg
+	}
+	if st == ST_HARD {
+		return palHard, rowBg
+	}
+	if st == ST_SOFT {
+		return palSoft, rowBg
+	}
+	return palBody, rowBg
+}
+
+func backButtonLeftX() int {
+	return SCREEN_W - CornerSize() - BACK_BTN_W - 3
+}
+
+func drawBackButton() {
+	bx := backButtonLeftX()
+	by := 2
+	bh := 15
+	bg := palBarBg
+	border := palRule
+	fg := palRule
+	if histCnt > 0 {
+		bg = palBg
+		border = palHard
+		fg = palHard
+	}
+	tft_fill_round_rect(bx, by, BACK_BTN_W, bh, 3, bg)
+	tft_draw_round_rect(bx, by, BACK_BTN_W, bh, 3, border)
+	// Crisp left-pointing arrow (arrowhead + horizontal shaft)
+	tft_fill_triangle(bx+5, by+7, bx+10, by+3, bx+10, by+11, fg)
+	tft_fill_rect(bx+10, by+6, 7, 3, fg)
+}
+
+func drawTopBar() {
+	tft_fill_rect(0, 0, SCREEN_W, TOP_H-1, palBarBg)
+	tft_draw_fast_hline(0, TOP_H-1, SCREEN_W, palRule)
+	DrawExitWedge()
+	DrawMenuWedge()
+	drawBackButton()
+
+	cs := CornerSize()
+	xStart := cs + 5
+	xMax := backButtonLeftX() - 4
+	maxChars := (xMax - xStart) / CELL_W
+
+	var i int
+	for i = 0; i < MAX_CRUMBS; i = i + 1 {
+		crumbX0[i] = -1
+		crumbX1[i] = -1
+	}
+
+	// Determine how many trailing crumbs fit alongside root "doc"
+	totalChars := cLen(int(&crumbLabel[0]), 32)
+	firstTail := 1
+	if crumbCnt > 1 {
+		used := totalChars
+		firstTail = crumbCnt
+		for i = crumbCnt - 1; i >= 1; i = i - 1 {
+			need := 3 + cLen(int(&crumbLabel[i*32]), 32)
+			if used+need > maxChars && i < crumbCnt-1 {
+				break
+			}
+			used = used + need
+			firstTail = i
+		}
+		if firstTail > 1 && used+5 > maxChars && firstTail < crumbCnt-1 {
+			firstTail = firstTail + 1
+		}
+	}
+
+	tft_set_text_datum(TL_DATUM)
+	curX := xStart
+	ty := 6
+
+	// Root crumb "doc"
+	w0 := cLen(int(&crumbLabel[0]), 32) * CELL_W
+	crumbX0[0] = curX - 2
+	crumbX1[0] = curX + w0 + 2
+	if crumbCnt > 1 {
+		tft_set_text_color(palHard, palBarBg)
+		tft_draw_cstr(int(&crumbLabel[0]), curX, ty, 1)
+		tft_draw_fast_hline(curX, ty+8, w0, palHard)
+	} else {
+		tft_set_text_color(palHead, palBarBg)
+		tft_draw_cstr(int(&crumbLabel[0]), curX, ty, 1)
+	}
+	curX = curX + w0
+
+	if firstTail > 1 {
+		tft_set_text_color(palBody, palBarBg)
+		tft_draw_string(" > ..", curX, ty, 1)
+		curX = curX + 5*CELL_W
+	}
+
+	for i = firstTail; i < crumbCnt; i = i + 1 {
+		tft_set_text_color(palBody, palBarBg)
+		tft_draw_string(" > ", curX, ty, 1)
+		curX = curX + 3*CELL_W
+
+		lblAddr := int(&crumbLabel[i*32])
+		lblLen := cLen(lblAddr, 32)
+		remCols := (xMax - curX) / CELL_W
+		if remCols <= 0 {
+			break
+		}
+		if lblLen > remCols {
+			lblLen = remCols
+		}
+		memcpy(int(&spanBuf[0]), lblAddr, lblLen)
+		spanBuf[lblLen] = 0
+		segW := lblLen * CELL_W
+
+		crumbX0[i] = curX - 2
+		crumbX1[i] = curX + segW + 2
+		if i < crumbCnt-1 {
+			tft_set_text_color(palHard, palBarBg)
+			tft_draw_cstr(int(&spanBuf[0]), curX, ty, 1)
+			tft_draw_fast_hline(curX, ty+8, segW, palHard)
+		} else {
+			tft_set_text_color(palHead, palBarBg)
+			tft_draw_cstr(int(&spanBuf[0]), curX, ty, 1)
+		}
+		curX = curX + segW
+	}
+}
+
+func computeScrollbarThumb() (int, int) {
+	if hasScrollbar == 0 || maxScrollPx <= 0 || totalDocPx <= 0 {
+		return SB_TRACK_Y, SB_TRACK_H
+	}
+	th := (SB_TRACK_H * VIEW_H) / totalDocPx
+	if th < MIN_THUMB_H {
+		th = MIN_THUMB_H
+	}
+	if th > SB_TRACK_H {
+		th = SB_TRACK_H
+	}
+	avail := SB_TRACK_H - th
+	ty := SB_TRACK_Y + (avail*scrollPx)/maxScrollPx
+	return ty, th
+}
+
+func drawScrollbar() {
+	if hasScrollbar == 0 {
+		return
+	}
+	// Vertical divider + outer frame
+	tft_draw_fast_vline(SB_X, VIEW_Y, VIEW_H, palRule)
+	tft_draw_fast_vline(SCREEN_W-1, VIEW_Y, VIEW_H, palRule)
+
+	// Top Arrow Box (PgUp)
+	tft_fill_rect(SB_X+1, VIEW_Y, SB_W-2, SB_ARROW_H-1, palBarBg)
+	tft_draw_fast_hline(SB_X, VIEW_Y+SB_ARROW_H-1, SB_W, palRule)
+	upCol := palHard
+	if scrollPx <= 0 {
+		upCol = palRule
+	}
+	tft_fill_triangle(SB_X+7, VIEW_Y+4, SB_X+3, VIEW_Y+11, SB_X+11, VIEW_Y+11, upCol)
+
+	// Bottom Arrow Box (PgDn)
+	tft_draw_fast_hline(SB_X, SB_BOT_Y, SB_W, palRule)
+	tft_fill_rect(SB_X+1, SB_BOT_Y+1, SB_W-2, SB_ARROW_H-1, palBarBg)
+	dnCol := palHard
+	if scrollPx >= maxScrollPx {
+		dnCol = palRule
+	}
+	tft_fill_triangle(SB_X+7, SCREEN_H-4, SB_X+3, SCREEN_H-11, SB_X+11, SCREEN_H-11, dnCol)
+
+	// Track & Proportional Thumb (drawn in 3 non-overlapping segments for zero flicker)
+	thumbY, thumbH := computeScrollbarThumb()
+	if thumbY > SB_TRACK_Y {
+		tft_fill_rect(SB_X+1, SB_TRACK_Y, SB_W-2, thumbY-SB_TRACK_Y, palBg)
+	}
+	tft_fill_rect(SB_X+1, thumbY, SB_W-2, thumbH, palRule)
+	tft_draw_rect(SB_X+1, thumbY, SB_W-2, thumbH, palBody)
+	if thumbH >= 14 {
+		midY := thumbY + thumbH/2
+		tft_draw_fast_hline(SB_X+4, midY-2, SB_W-8, palHead)
+		tft_draw_fast_hline(SB_X+4, midY+1, SB_W-8, palHead)
+	}
+	afterY := thumbY + thumbH
+	endTrackY := SB_TRACK_Y + SB_TRACK_H
+	if afterY < endTrackY {
+		tft_fill_rect(SB_X+1, afterY, SB_W-2, endTrackY-afterY, palBg)
+	}
+}
+
+func drawSingleDocRow(r int, rowY int, contentW int) {
+	if r < 0 || r >= docLines {
+		fillClippedViewRect(0, rowY, contentW, LINE_H, palBg)
+		return
+	}
+	tPad := int(rowTopPad[r])
+	bPad := int(rowBotPad[r])
+	if tPad > 0 {
+		fillClippedViewRect(0, rowY, contentW, tPad, palBg)
+	}
+	coreY := rowY + tPad
+
+	rk := int(rowMeta[r])
+	if rk == ROW_BLANK {
+		fillClippedViewRect(0, coreY, contentW, LINE_H+bPad, palBg)
+		return
+	}
+	if rk == ROW_HRULE {
+		fillClippedViewRect(0, coreY, contentW, 5, palBg)
+		fillClippedViewRect(0, coreY+5, textLeftX, 1, palBg)
+		fillClippedViewRect(textLeftX, coreY+5, activeCols*CELL_W, 1, palRule)
+		fillClippedViewRect(textLeftX+activeCols*CELL_W, coreY+5, contentW-(textLeftX+activeCols*CELL_W), 1, palBg)
+		fillClippedViewRect(0, coreY+6, contentW, 5+bPad, palBg)
+		return
+	}
+
+	base := r * ROW_STRIDE
+	isCodeBlk := 0
+	if rk == ROW_CBLOCK {
+		isCodeBlk = 1
+	}
+
+	// Left & right gutters across core LINE_H
+	if isCodeBlk != 0 {
+		fillClippedViewRect(0, coreY, 2, LINE_H, palBg)
+		if textLeftX > 2 {
+			fillClippedViewRect(2, coreY, textLeftX-2, LINE_H, palCodeBg)
+		}
+		rightTextEnd := textLeftX + activeCols*CELL_W
+		if contentW-2 > rightTextEnd {
+			fillClippedViewRect(rightTextEnd, coreY, (contentW-2)-rightTextEnd, LINE_H, palCodeBg)
+		}
+		fillClippedViewRect(contentW-2, coreY, 2, LINE_H, palBg)
+	} else {
+		fillClippedViewRect(0, coreY, textLeftX, LINE_H, palBg)
+		rightTextEnd := textLeftX + activeCols*CELL_W
+		if contentW > rightTextEnd {
+			fillClippedViewRect(rightTextEnd, coreY, contentW-rightTextEnd, LINE_H, palBg)
+		}
+	}
+
+	// Top 1px row band (coreY): dark-blue above inline/block code cells, palBg elsewhere
+	c := 0
+	for c < activeCols {
+		st0 := int(rowStyle[base+c])
+		topCol := palBg
+		if isCodeBlk != 0 || st0 == ST_CODE {
+			topCol = palCodeBg
+		}
+		cEnd := c + 1
+		for cEnd < activeCols {
+			stN := int(rowStyle[base+cEnd])
+			nCol := palBg
+			if isCodeBlk != 0 || stN == ST_CODE {
+				nCol = palCodeBg
+			}
+			if nCol != topCol {
+				break
+			}
+			cEnd = cEnd + 1
+		}
+		fillClippedViewRect(textLeftX+c*CELL_W, coreY, (cEnd-c)*CELL_W, 1, topCol)
+		c = cEnd
+	}
+
+	// 8px glyph band (coreY + 1 .. coreY + 8): batch consecutive ASCII runs by style
+	tft_set_text_datum(TL_DATUM)
+	gy := coreY + 1
+	if gy < SCREEN_H && gy+FONT_H > VIEW_Y {
+		c = 0
+		for c < activeCols {
+			ch := int(rowChars[base+c])
+			st := int(rowStyle[base+c])
+			fg, bg := styleColors(st, rk)
+			if ch >= 0x80 {
+				drawCustomGlyphClipped(textLeftX+c*CELL_W, gy, ch, fg, bg)
+				c = c + 1
+				continue
+			}
+			sLen := 0
+			cStart := c
+			for c < activeCols {
+				chN := int(rowChars[base+c])
+				stN := int(rowStyle[base+c])
+				if chN >= 0x80 || stN != st {
+					break
+				}
+				spanBuf[sLen] = byte(chN)
+				sLen = sLen + 1
+				c = c + 1
+			}
+			spanBuf[sLen] = 0
+			tft_set_text_color(fg, bg)
+			tft_draw_cstr(int(&spanBuf[0]), textLeftX+cStart*CELL_W, gy, 1)
+		}
+	}
+
+	// coreY + 9 (1px underline / code-pill bottom) & coreY + 10 (1px inter-line / H1 rule)
+	c = 0
+	for c < activeCols {
+		st0 := int(rowStyle[base+c])
+		uCol := palBg
+		if isCodeBlk != 0 || st0 == ST_CODE {
+			uCol = palCodeBg
+		} else if st0 == ST_HARD {
+			uCol = palHard
+		} else if st0 == ST_SOFT {
+			uCol = palSoft
+		}
+		cEnd := c + 1
+		for cEnd < activeCols {
+			stN := int(rowStyle[base+cEnd])
+			nCol := palBg
+			if isCodeBlk != 0 || stN == ST_CODE {
+				nCol = palCodeBg
+			} else if stN == ST_HARD {
+				nCol = palHard
+			} else if stN == ST_SOFT {
+				nCol = palSoft
+			}
+			if nCol != uCol {
+				break
+			}
+			cEnd = cEnd + 1
+		}
+		fillClippedViewRect(textLeftX+c*CELL_W, coreY+9, (cEnd-c)*CELL_W, 1, uCol)
+		c = cEnd
+	}
+
+	botCol := palBg
+	if isCodeBlk != 0 {
+		botCol = palCodeBg
+	} else if rk == ROW_H1 {
+		botCol = palRule
+	}
+	fillClippedViewRect(textLeftX, coreY+10, activeCols*CELL_W, 1, botCol)
+
+	if bPad > 0 {
+		fillClippedViewRect(0, coreY+LINE_H, contentW, bPad, palBg)
+	}
+}
+
+func findRowAtDocY(docY int) int {
+	if docLines <= 0 || docY <= 0 {
+		return 0
+	}
+	var r int
+	for r = 0; r < docLines; r = r + 1 {
+		if docY < rowYOff[r+1] {
+			return r
+		}
+	}
+	return docLines - 1
+}
+
+func drawViewport() {
+	contentW := SCREEN_W
+	if hasScrollbar != 0 {
+		contentW = SB_X
+	}
+	firstRow := findRowAtDocY(scrollPx)
+	y := VIEW_Y + (rowYOff[firstRow] - scrollPx)
+	needTopMask := 0
+	if y < VIEW_Y {
+		needTopMask = 1
+	}
+	r := firstRow
+	for y < SCREEN_H {
+		if r >= docLines {
+			fillClippedViewRect(0, y, contentW, SCREEN_H-y, palBg)
+			break
+		}
+		drawSingleDocRow(r, y, contentW)
+		y = y + (rowYOff[r+1] - rowYOff[r])
+		r = r + 1
+	}
+	if needTopMask != 0 {
+		// Mask any top-row ASCII pixels that extended above VIEW_Y into the top bar
+		drawTopBar()
+	}
+	if hasScrollbar != 0 {
+		drawScrollbar()
+	}
+}
+
+func drawFullScreen() {
+	drawTopBar()
+	drawViewport()
+}
+
+func scrollBy(deltaPx int) {
+	if hasScrollbar == 0 || maxScrollPx <= 0 {
+		return
+	}
+	ns := scrollPx + deltaPx
+	if ns < 0 {
+		ns = 0
+	}
+	if ns > maxScrollPx {
+		ns = maxScrollPx
+	}
+	if ns != scrollPx {
+		scrollPx = ns
+		drawViewport()
+		os_delay_ms(220)
+	}
+}
+
+// ============================================================================
+// Hit-Testing & NE Menu Wedge Overlay
+// ============================================================================
+
+func findLinkAtScreen(tx int, ty int) int {
+	if ty < VIEW_Y || ty >= SCREEN_H {
+		return -1
+	}
+	if hasScrollbar != 0 && tx >= SB_TOUCH_X {
+		return -1
+	}
+	docY := (ty - VIEW_Y) + scrollPx
+	if docY < 0 || docY >= totalDocPx {
+		return -1
+	}
+	row := findRowAtDocY(docY)
+	col := (tx - textLeftX) / CELL_W
+	if row >= 0 && row < docLines && col >= 0 && col < activeCols {
+		exact := int(rowLink[row*ROW_STRIDE+col])
+		if exact != NO_LINK {
+			return exact
+		}
+	}
+
+	// Forgiving resistive-touch snap within +-1 row and +-2 cols
+	bestLk := -1
+	bestDist2 := 999999
+	var r int
+	var c int
+	for r = row - 1; r <= row+1; r = r + 1 {
+		if r < 0 || r >= docLines {
+			continue
+		}
+		cy := VIEW_Y + ((rowYOff[r]+rowYOff[r+1])/2 - scrollPx)
+		for c = col - 2; c <= col+2; c = c + 1 {
+			if c < 0 || c >= activeCols {
+				continue
+			}
+			lk := int(rowLink[r*ROW_STRIDE+c])
+			if lk != NO_LINK {
+				cx := textLeftX + c*CELL_W + CELL_W/2
+				dx := tx - cx
+				dy := (ty - cy) * 2
+				d2 := dx*dx + dy*dy
+				if d2 < bestDist2 && d2 <= 460 {
+					bestDist2 = d2
+					bestLk = lk
+				}
+			}
+		}
+	}
+	return bestLk
+}
+
+func pollFilteredClick() (bool, int, int) {
+	clicked, tx, ty := os_read_click()
+	if clicked {
+		now := os_millis()
+		if now-lastClickMs < 220 {
+			return false, 0, 0
+		}
+		lastClickMs = now
+		return true, tx, ty
+	}
+	return false, 0, 0
+}
+
+func drawMenuRow(x int, y int, w int, h int, label string, enabled int) {
+	bg := palBarBg
+	fg := palHead
+	if enabled == 0 {
+		fg = palRule
+	}
+	tft_fill_round_rect(x, y, w, h, 4, bg)
+	tft_draw_round_rect(x, y, w, h, 4, palRule)
+	tft_set_text_datum(MC_DATUM)
+	tft_set_text_color(fg, bg)
+	tft_draw_string(label, x+w/2, y+h/2, 1)
+	tft_set_text_datum(TL_DATUM)
+}
+
+func drawMenuOverlay() {
+	mx := 142
+	my := 22
+	mw := 174
+	mh := 146
+	tft_fill_round_rect(mx, my, mw, mh, 6, palBg)
+	tft_draw_round_rect(mx, my, mw, mh, 6, palHard)
+
+	canBack := 0
+	if histCnt > 0 {
+		canBack = 1
+	}
+	canUp := 0
+	if curNode[0] != 0 {
+		canUp = 1
+	}
+
+	drawMenuRow(mx+8, my+8, mw-16, 24, "< Back", canBack)
+	drawMenuRow(mx+8, my+36, mw-16, 24, "Up One Level", canUp)
+	drawMenuRow(mx+8, my+64, mw-16, 24, "Doc Home", 1)
+
+	// Palette row shows active palette name
+	p := setStr(int(&spanBuf[0]), "Color: ", 64)
+	appendStr(int(&spanBuf[0]), p, paletteName(curPalette), 64)
+	tft_fill_round_rect(mx+8, my+92, mw-16, 24, 4, palCodeBg)
+	tft_draw_round_rect(mx+8, my+92, mw-16, 24, 4, palSoft)
+	tft_set_text_datum(MC_DATUM)
+	tft_set_text_color(palCodeFg, palCodeBg)
+	tft_draw_cstr(int(&spanBuf[0]), mx+mw/2, my+104, 1)
+	tft_set_text_datum(TL_DATUM)
+
+	tft_set_text_datum(MC_DATUM)
+	tft_set_text_color(palBody, palBg)
+	tft_draw_string("[Tap outside to close]", mx+mw/2, my+131, 1)
+	tft_set_text_datum(TL_DATUM)
+}
+
+func runMenuModal() {
+	drawMenuOverlay()
+	os_delay_ms(220)
+
+	mx := 142
+	my := 22
+	mw := 174
+	mh := 146
+
+	for {
+		clicked, tx, ty := pollFilteredClick()
+		if clicked {
+			if IsMenuWedge(tx, ty) || tx < mx || tx >= mx+mw || ty < my || ty >= my+mh {
+				drawFullScreen()
+				os_delay_ms(160)
+				return
+			}
+			// Row 0: Back (y = my+8 .. my+32)
+			if ty >= my+6 && ty < my+34 {
+				if histCnt > 0 {
+					navigateBack()
+					os_delay_ms(160)
+					return
+				}
+			} else if ty >= my+34 && ty < my+62 {
+				// Row 1: Up One Level
+				if curNode[0] != 0 {
+					var up [96]byte
+					if curIsDir == 0 {
+						currentParentDir(int(&up[0]), 96)
+					} else {
+						normalizeRelDocPath(int(&curNode[0]), "..", int(&up[0]), 96)
+					}
+					navigateTo(int(&up[0]), 1)
+					os_delay_ms(160)
+					return
+				}
+			} else if ty >= my+62 && ty < my+90 {
+				// Row 2: Doc Home
+				var root [4]byte
+				root[0] = 0
+				navigateTo(int(&root[0]), 1)
+				os_delay_ms(160)
+				return
+			} else if ty >= my+90 && ty < my+118 {
+				// Row 3: Cycle Color Palette live!
+				applyPalette((curPalette + 1) % NUM_PALETTES)
+				savePaletteConfig()
+				drawFullScreen()
+				drawMenuOverlay()
+			} else {
+				drawFullScreen()
+				os_delay_ms(160)
+				return
+			}
+		}
+		os_delay_ms(16)
+	}
+}
+
+// ============================================================================
+// Main Entry Point & Event Loop
+// ============================================================================
+
+func main() {
+	initGlyphsAndPalettes()
+	applyPalette(0)
+	loadPaletteConfig()
+	discoverDocRoot()
+
+	var argBuf [96]byte
+	argBuf[0] = 0
+	argLen := os_get_app_arg(int(&argBuf[0]), 95)
+	if argLen > 0 {
+		argBuf[argLen] = 0
+		var startRel [96]byte
+		var emptyBase [4]byte
+		emptyBase[0] = 0
+		normalizeRelDocPath(int(&emptyBase[0]), int(&argBuf[0]), int(&startRel[0]), 96)
+		loadDocNode(int(&startRel[0]), 0)
+	} else {
+		var root [4]byte
+		root[0] = 0
+		loadDocNode(int(&root[0]), 0)
+	}
+
+	tft_fill_screen(palBg)
+	drawFullScreen()
+
+	for {
+		// 1. While actively dragging the scrollbar thumb, stream continuous touch for 1px smooth scroll
+		if sbDragging != 0 {
+			touched, _, rty := os_read_touch()
+			if touched {
+				_, thumbH := computeScrollbarThumb()
+				avail := SB_TRACK_H - thumbH
+				if avail > 0 && maxScrollPx > 0 {
+					rel := (rty - sbGrabOff) - SB_TRACK_Y
+					if rel < 0 {
+						rel = 0
+					}
+					if rel > avail {
+						rel = avail
+					}
+					ns := (rel*maxScrollPx + avail/2) / avail
+					if ns != scrollPx {
+						scrollPx = ns
+						drawViewport()
+					}
+				}
+				os_delay_ms(12)
+				continue
+			}
+			sbDragging = 0
+			lastClickMs = os_millis()
+			os_delay_ms(16)
+			continue
+		}
+
+		// 2. Discrete leading-edge click polling (initiates thumb drag when pressed on thumb)
+		clicked, tx, ty := pollFilteredClick()
+		if clicked {
+			if IsMenuWedge(tx, ty) {
+				runMenuModal()
+				continue
+			}
+
+			if ty < TOP_H {
+				// Top bar [<-] Back button (just left of NE Menu Wedge)
+				if tx >= backButtonLeftX()-2 && tx < SCREEN_W-CornerSize() {
+					if histCnt > 0 {
+						navigateBack()
+					}
+					continue
+				}
+				// Top bar breadcrumb click
+				var i int
+				for i = 0; i < crumbCnt; i = i + 1 {
+					if crumbX0[i] >= 0 && tx >= int(crumbX0[i]) && tx <= int(crumbX1[i]) {
+						if i < crumbCnt-1 {
+							var dest [96]byte
+							copyCStr(int(&dest[0]), int(&crumbTarget[i*CRUMB_STRIDE]), 96)
+							navigateTo(int(&dest[0]), 1)
+						} else if scrollPx > 0 {
+							scrollPx = 0
+							drawViewport()
+							os_delay_ms(220)
+						}
+						break
+					}
+				}
+				continue
+			}
+
+			if hasScrollbar != 0 && tx >= SB_TOUCH_X && ty >= VIEW_Y {
+				// Right-hand scrollbar: PgUp/PgDn arrows, thumb drag grab, or track step
+				thumbY, thumbH := computeScrollbarThumb()
+				if ty < SB_TRACK_Y {
+					scrollBy(-PAGE_STEP)
+				} else if ty >= SB_BOT_Y {
+					scrollBy(PAGE_STEP)
+				} else if ty >= thumbY-4 && ty <= thumbY+thumbH+4 {
+					sbDragging = 1
+					sbGrabOff = ty - thumbY
+				} else if ty < thumbY {
+					scrollBy(-PAGE_STEP)
+				} else {
+					scrollBy(PAGE_STEP)
+				}
+				continue
+			}
+
+			// Document body link click
+			lk := findLinkAtScreen(tx, ty)
+			if lk >= 0 && lk < linkCnt {
+				var target [96]byte
+				copyCStr(int(&target[0]), int(&linkTarget[lk*LINK_STRIDE]), 96)
+				navigateTo(int(&target[0]), 1)
+			}
+		}
+
+		os_delay_ms(16)
+	}
+}

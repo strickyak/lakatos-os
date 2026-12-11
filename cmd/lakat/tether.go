@@ -780,28 +780,59 @@ func normalizeVfsDest(rawDest string) (cleaned string, trailingSlash bool, err e
 	return cleaned, trailingSlash, nil
 }
 
-// PushBytes uploads data (originally from srcBaseName) to vfsDest in the
+// ensureVfsDirChain creates every missing VFS directory along dirPath top-down
+// (so both LittleFS/SD and HTTP Superhighway /net get parent dirs before children)
+// and caches verified directories in madeDirs when non-nil.
+func (b *TetherBridge) ensureVfsDirChain(dirPath string, madeDirs map[string]bool) {
+	cleaned := path.Clean(dirPath)
+	if cleaned == "/" || cleaned == "." || cleaned == "/flash" || cleaned == "/sd" || cleaned == "/net" {
+		return
+	}
+	if madeDirs != nil && madeDirs[cleaned] {
+		return
+	}
+	parts := strings.Split(strings.TrimPrefix(cleaned, "/"), "/")
+	if len(parts) <= 1 {
+		return
+	}
+	cur := "/" + parts[0]
+	for i := 1; i < len(parts); i++ {
+		cur += "/" + parts[i]
+		if madeDirs != nil && madeDirs[cur] {
+			continue
+		}
+		if st, err := b.FuseStat(cur); err != nil || !st.IsDir {
+			_ = b.FuseMkdir(cur)
+		}
+		if madeDirs != nil {
+			madeDirs[cur] = true
+		}
+	}
+}
+
+// PushBytes uploads data (originally from srcBaseName, which may be a relative
+// slash-separated subpath such as "langs/apl/README.md") to vfsDest in the
 // Lakatos VFS using chunked @FUSE WRITE + COMMIT commands, returning the
 // resolved destination file path in the VFS.
 func (b *TetherBridge) PushBytes(srcBaseName string, data []byte, vfsDest string) (string, error) {
+	return b.pushBytesWithCache(srcBaseName, data, vfsDest, nil)
+}
+
+func (b *TetherBridge) pushBytesWithCache(srcBaseName string, data []byte, vfsDest string, madeDirs map[string]bool) (string, error) {
 	cleaned, trailingSlash, err := normalizeVfsDest(vfsDest)
 	if err != nil {
 		return "", err
 	}
 
 	targetPath := cleaned
-	if trailingSlash || cleaned == "/flash" || cleaned == "/sd" || cleaned == "/net" {
+	if trailingSlash || strings.Contains(srcBaseName, "/") ||
+		cleaned == "/flash" || cleaned == "/sd" || cleaned == "/net" {
 		targetPath = path.Join(cleaned, srcBaseName)
 	} else if st, err := b.FuseStat(cleaned); err == nil && st.IsDir {
 		targetPath = path.Join(cleaned, srcBaseName)
 	}
 
-	parentDir := path.Dir(targetPath)
-	if parentDir != "/flash" && parentDir != "/sd" && parentDir != "/net" && parentDir != "/" && parentDir != "." {
-		if st, err := b.FuseStat(parentDir); err != nil || !st.IsDir {
-			_ = b.FuseMkdir(parentDir)
-		}
-	}
+	b.ensureVfsDirChain(path.Dir(targetPath), madeDirs)
 
 	const maxChunk = 512
 	if len(data) == 0 {
@@ -857,7 +888,8 @@ func pushViaFuseMount(mountPoint, srcBaseName string, data []byte, vfsDest strin
 
 	targetPath := cleaned
 	hostPath := filepath.Join(mountPoint, strings.TrimPrefix(targetPath, "/"))
-	if trailingSlash || cleaned == "/flash" || cleaned == "/sd" || cleaned == "/net" {
+	if trailingSlash || strings.Contains(srcBaseName, "/") ||
+		cleaned == "/flash" || cleaned == "/sd" || cleaned == "/net" {
 		targetPath = path.Join(cleaned, srcBaseName)
 		hostPath = filepath.Join(mountPoint, strings.TrimPrefix(targetPath, "/"))
 	} else if st, err := os.Stat(hostPath); err == nil && st.IsDir() {
@@ -876,15 +908,96 @@ func pushViaFuseMount(mountPoint, srcBaseName string, data []byte, vfsDest strin
 	return targetPath, nil
 }
 
+type pushItem struct {
+	srcPath string
+	srcBase string
+	data    []byte
+}
+
+func shouldSkipPushDirEntry(name string) bool {
+	return strings.HasPrefix(name, ".") || strings.HasSuffix(name, "~")
+}
+
+func collectPushItems(srcPaths []string) ([]pushItem, bool, error) {
+	var items []pushItem
+	hasDir := false
+	for _, rawSrc := range srcPaths {
+		hasTrailingSep := strings.HasSuffix(rawSrc, "/") || strings.HasSuffix(rawSrc, string(os.PathSeparator))
+		st, err := os.Stat(rawSrc)
+		if err != nil {
+			return nil, false, err
+		}
+		if !st.IsDir() {
+			data, err := os.ReadFile(rawSrc)
+			if err != nil {
+				return nil, false, err
+			}
+			items = append(items, pushItem{
+				srcPath: rawSrc,
+				srcBase: filepath.Base(rawSrc),
+				data:    data,
+			})
+			continue
+		}
+
+		hasDir = true
+		cleanRoot := filepath.Clean(rawSrc)
+		prefixDir := ""
+		if len(srcPaths) > 1 && !hasTrailingSep {
+			prefixDir = filepath.Base(cleanRoot)
+		}
+		walkErr := filepath.Walk(cleanRoot, func(curPath string, info os.FileInfo, werr error) error {
+			if werr != nil {
+				return werr
+			}
+			if curPath == cleanRoot {
+				return nil
+			}
+			name := info.Name()
+			if shouldSkipPushDirEntry(name) {
+				if info.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if info.IsDir() {
+				return nil
+			}
+			rel, err := filepath.Rel(cleanRoot, curPath)
+			if err != nil {
+				return err
+			}
+			relSlash := filepath.ToSlash(rel)
+			if prefixDir != "" {
+				relSlash = path.Join(prefixDir, relSlash)
+			}
+			data, err := os.ReadFile(curPath)
+			if err != nil {
+				return err
+			}
+			items = append(items, pushItem{
+				srcPath: curPath,
+				srcBase: relSlash,
+				data:    data,
+			})
+			return nil
+		})
+		if walkErr != nil {
+			return nil, false, walkErr
+		}
+	}
+	return items, hasDir, nil
+}
+
 func cmdPush(args []string) {
 	fs := flag.NewFlagSet("push", flag.ExitOnError)
 	wire := fs.String("wire", "/dev/ttyUSB0", "Serial device connected to CYD (e.g. /dev/ttyUSB0 or /dev/ttyACM0)")
 	baud := fs.Uint("baud", 921600, "Serial baud rate")
 	quiet := fs.Bool("q", false, "Suppress output on success")
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: lakat push [-wire /dev/ttyUSB0] [-baud 921600] [-q] SRC_FILEPATH... VFS_DEST\n\n")
-		fmt.Fprintf(os.Stderr, "Uploads one or more SRC_FILEPATH files from the Linux PC to VFS_DEST (/flash/..., /sd/..., or /net/...)\n")
-		fmt.Fprintf(os.Stderr, "in the Lakatos VFS.\n\n")
+		fmt.Fprintf(os.Stderr, "Usage: lakat push [-wire /dev/ttyUSB0] [-baud 921600] [-q] SRC_PATH... VFS_DEST\n\n")
+		fmt.Fprintf(os.Stderr, "Uploads one or more files or directory trees from the Linux PC to VFS_DEST\n")
+		fmt.Fprintf(os.Stderr, "(/flash/..., /sd/..., or /net/...) in the Lakatos VFS.\n\n")
 		fs.PrintDefaults()
 	}
 	fs.Parse(args)
@@ -896,37 +1009,14 @@ func cmdPush(args []string) {
 
 	srcPaths := fs.Args()[:fs.NArg()-1]
 	vfsDest := fs.Arg(fs.NArg() - 1)
-	if len(srcPaths) > 1 && !strings.HasSuffix(vfsDest, "/") &&
+	items, hasDir, err := collectPushItems(srcPaths)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "lakat push: %v\n", err)
+		os.Exit(1)
+	}
+	if (len(srcPaths) > 1 || hasDir) && !strings.HasSuffix(vfsDest, "/") &&
 		vfsDest != "/flash" && vfsDest != "/sd" && vfsDest != "/net" {
 		vfsDest += "/"
-	}
-
-	type pushItem struct {
-		srcPath string
-		srcBase string
-		data    []byte
-	}
-	var items []pushItem
-	for _, srcPath := range srcPaths {
-		st, err := os.Stat(srcPath)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "lakat push: %v\n", err)
-			os.Exit(1)
-		}
-		if st.IsDir() {
-			fmt.Fprintf(os.Stderr, "lakat push: %s is a directory (expected a file)\n", srcPath)
-			os.Exit(1)
-		}
-		data, err := os.ReadFile(srcPath)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "lakat push: %v\n", err)
-			os.Exit(1)
-		}
-		items = append(items, pushItem{
-			srcPath: srcPath,
-			srcBase: filepath.Base(srcPath),
-			data:    data,
-		})
 	}
 
 	// If a live `lakat tether` FUSE mount is active, write through it so we do
@@ -976,8 +1066,9 @@ func cmdPush(args []string) {
 	bridge.FusePushBegin()
 	defer bridge.FusePushEnd()
 
+	madeDirs := make(map[string]bool)
 	for _, it := range items {
-		targetPath, err := bridge.PushBytes(it.srcBase, it.data, vfsDest)
+		targetPath, err := bridge.pushBytesWithCache(it.srcBase, it.data, vfsDest, madeDirs)
 		if err != nil {
 			bridge.FusePushEnd()
 			fmt.Fprintf(os.Stderr, "lakat push %s -> %s failed: %v\n", it.srcPath, targetPath, err)

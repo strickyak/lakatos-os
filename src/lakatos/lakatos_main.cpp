@@ -682,8 +682,8 @@ struct HomeAppEntry {
   uint8_t source;        // HomeAppSource
 };
 
-static constexpr int kMaxHomeApps   = 36;
-static constexpr int kMaxDirEntries = 48;
+static constexpr int kMaxHomeApps   = 48;
+static constexpr int kMaxDirEntries = 64;
 static constexpr int kRowsPerPage   = 6;
 
 static ShellScreenMode gScreenMode      = SCREEN_HOME;

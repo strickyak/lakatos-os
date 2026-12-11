@@ -36,6 +36,7 @@ push: lakatos
 	$(LAKAT) push build/subapps/*.sapp /sd/subapps/
 	$(LAKAT) push build/bin/*.sapp /sd/bin/
 	$(LAKAT) push apps/tersetalk/prelude.tt /sd/tersetalk/
+	$(LAKAT) push cyddoc/ /sd/doc/
 
 push-to-net: build-lakatos
 	$(LAKAT) push build/apps/lakatos.krn /net/apps/
@@ -44,14 +45,16 @@ push-to-net: build-lakatos
 	$(LAKAT) push build/subapps/*.sapp /net/subapps/
 	$(LAKAT) push build/bin/*.sapp /net/bin/
 	$(LAKAT) push apps/tersetalk/prelude.tt /net/tersetalk/
+	$(LAKAT) push cyddoc/ /net/doc/
 push-scp-to-net: build-lakatos
 	scp build/apps/lakatos.krn root@pizga.net:/home/highway/superhighway/fs/apps/
 	scp build/apps/native.bin  root@pizga.net:/home/highway/superhighway/fs/apps/
 	scp build/apps/*.lapp  root@pizga.net:/home/highway/superhighway/fs/apps/
 	scp build/subapps/*.sapp  root@pizga.net:/home/highway/superhighway/fs/subapps/
-	ssh root@pizga.net 'mkdir -p /home/highway/superhighway/fs/bin /home/highway/superhighway/fs/tersetalk'
+	ssh root@pizga.net 'mkdir -p /home/highway/superhighway/fs/bin /home/highway/superhighway/fs/tersetalk /home/highway/superhighway/fs/doc'
 	scp build/bin/*.sapp  root@pizga.net:/home/highway/superhighway/fs/bin/
 	scp apps/tersetalk/prelude.tt root@pizga.net:/home/highway/superhighway/fs/tersetalk/
+	scp -r cyddoc/* root@pizga.net:/home/highway/superhighway/fs/doc/
 	ssh root@pizga.net 'chown -R highway /home/highway/superhighway/fs/'
 
 lakat:
@@ -94,6 +97,7 @@ apps: lakat
 	$(LAKAT) compile -req $(REQ) -title "graph" -o build/apps/graph.lapp apps/graph/graph.lgolf
 	$(LAKAT) compile -req $(REQ) -title "ambient" -o build/apps/ambient.lapp apps/ambient/ambient.lgolf
 	$(LAKAT) compile -req $(REQ) -title "shell" -o build/apps/shell.lapp apps/shell/shell.lgolf
+	$(LAKAT) compile -req $(REQ) -title "doc" -o build/apps/doc.lapp apps/doc/doc.lgolf
 	$(LAKAT) compile -req $(REQ) -title "Color Bars" -o build/subapps/colorbars.sapp subapps/colorbars/colorbars.lgolf
 	$(LAKAT) compile -req $(REQ) -title "Green Rain" -o build/subapps/green-rain.sapp subapps/green-rain/green-rain.lgolf
 	$(LAKAT) compile -req $(REQ) -title "Clock" -o build/subapps/clock.sapp subapps/clock/clock.lgolf
