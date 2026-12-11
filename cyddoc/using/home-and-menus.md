@@ -11,7 +11,13 @@ If the corner target feels too small for your finger or stylus, open **CONFIG** 
 ## NE Menu Wedge
 Many apps (and the Home screen itself) draw a white triangle **Menu Wedge** in the top-right **NE corner**:
 
-- On the **Home Screen**, the NE Menu Wedge opens **Files**, **Mode** (Active / Ambient / Demo), **Config**, **Storage**, and **About**.
-- Inside **doc**, the NE Menu Wedge provides `< Back` (returning from cross-tree jumps), `Up One Level`, `Doc Home`, and **Color Palette** switching.
+- On the **Home Screen**, the NE Menu Wedge opens **Files**, **Mode** (Active / Ambient / Demo), **Config**, **Storage**, and **About** (which shows kernel version, free RAM, `/net` URL, and the GitHub repo `https://github.com/strickyak/lakatos-os`).
+- Inside **doc**, the NE Menu Wedge provides `< Back` (also on the header `←` button), `Up One Level`, `Doc Home`, and **Color Palette** switching.
+
+## Open Source on GitHub
+Full Lakatos OS firmware, LGolf toolchain, and app source code live at:
+```
+https://github.com/strickyak/lakatos-os
+```
 
 See next: [Config, Wi-Fi & Calibration](config-and-wifi.md)

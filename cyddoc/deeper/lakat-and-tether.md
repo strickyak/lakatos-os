@@ -1,6 +1,6 @@
 # `lakat` CLI & Linux FUSE Tether
 
-The Go CLI tool `./build/lakat` on your Linux PC compiles, emulates, pushes, and mounts the CYD:
+Clone the repository from `https://github.com/strickyak/lakatos-os` and build `./build/lakat` (`make lakat`) to compile, emulate, push, and mount the CYD:
 
 - `lakat compile -title "my" -o my.lapp my.lgolf`: Compiles LGolf source to a signed `.lapp`.
 - `lakat push SRC... /sd/dest/`: Pushes files or entire directory trees (like `cyddoc/ /sd/doc/`) over USB `@FUSE`, automatically pausing background tasks on the CYD for fast transfers.

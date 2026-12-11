@@ -1,5 +1,7 @@
 # Lakatos OS for ESP32 Cheap Yellow Displays
 
+Repository: [https://github.com/strickyak/lakatos-os](https://github.com/strickyak/lakatos-os)
+
 This is a project to make toys for friends and family.
 *  When ambient, it's a picture gallery.
 *  But if you pick it up, it has games and demos and even programming languages to play with.

@@ -1715,10 +1715,17 @@ void runLakatosAboutScreen() {
     char kverBuf[32];
     snprintf(kverBuf, sizeof(kverBuf), "%lld", (long long)lakatosGetKernelVersionSec());
     drawRow("Kernel Ver:", String(kverBuf), TFT_CYAN);
-    drawRow("Device ID:", String(gDeviceName) + "/" + String(gSerialNo), TFT_YELLOW);
-    drawRow("Airport:", String(gAirportCode) + " (" + String(gAirportCity) + ")", TFT_CYAN);
     drawRow("Free RAM:", String(ESP.getFreeHeap() / 1024) + " KB SRAM", TFT_WHITE);
     drawRow("/net URL:", String(gShUrl).substring(0, 24), TFT_MAGENTA);
+
+    tft.drawFastHLine(16, 174, 288, 0x39E7);
+    tft.setTextDatum(TC_DATUM);
+    tft.setTextColor(TFT_LIGHTGREY, 0x1082);
+    tft.drawString("Source Code & Documentation on GitHub:", 160, 184, 1);
+    const char* kGithubUrl = "https://github.com/strickyak/lakatos-os";
+    uint8_t ghFont = (tft.textWidth(kGithubUrl, 2) <= 292) ? 2 : 1;
+    tft.setTextColor(TFT_GREEN, 0x1082);
+    tft.drawString(kGithubUrl, 160, (ghFont == 2) ? 199 : 203, ghFont);
   }
 
   lakatosWaitTouchRelease();

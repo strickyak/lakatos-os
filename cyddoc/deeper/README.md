@@ -6,6 +6,7 @@ Under-the-hood architecture, PC tethering, and writing your own CYD apps:
 - [`lakat` CLI & Linux FUSE Tether](lakat-and-tether.md)
 - [LGolf `.lapp`, Subapps & `native.bin`](lgolf-and-native.md)
 
-On your Linux PC, see `doc/writing-lakatos-apps.md` in the `yak-cyd` repository for the complete syscall and ABI reference.
+Source code & developer guides (`doc/`):
+`https://github.com/strickyak/lakatos-os`
 
 User shell guide: [UNIX VFS Shell](/langs/shell/)
