@@ -22,11 +22,12 @@ import (
 )
 
 const (
-	NullGuardSize   = 256
-	StringPoolBase  = 0x0100
-	OsScratchSize   = 512
-	MaxFrameBytes   = 4096
-	HeapBlockHdrLen = 8
+	NullGuardSize        = 256
+	StringPoolBase       = 0x0100
+	OsScratchSize        = 512
+	MaxFrameBytes        = 4096
+	HeapBlockHdrLen      = 8
+	LakatosCommonBufSize = 4096
 )
 
 type FunctionMeta struct {
@@ -100,7 +101,9 @@ type VM struct {
 	PrefetchBytes      uint32
 	PrefetchBuf        []byte
 	CornerExitDisabled bool
+	CornerExited       bool
 	CornerSize         int
+	CommonBuf          []byte
 	ReqKernelSec       int64
 	KernelVersionSec   int64
 	AppArg             string
@@ -134,6 +137,7 @@ func NewVM(lappOrLcod []byte) (*VM, error) {
 		Stdout:       os.Stdout,
 		VfsRoot:      "build",
 		CornerSize:   12,
+		CommonBuf:    make([]byte, LakatosCommonBufSize),
 	}
 	if err := vm.loadModule(payload); err != nil {
 		return nil, err
@@ -2069,6 +2073,7 @@ func (vm *VM) execSyscall(sysId byte) error {
 			cs := vm.cornerSize()
 			if !vm.CornerExitDisabled && vm.CurrentTouch.X >= 0 && vm.CurrentTouch.X < cs && vm.CurrentTouch.Y >= 0 && vm.CurrentTouch.Y < cs {
 				vm.CurrentTouch.Touched = false
+				vm.CornerExited = true
 				vm.ExitCode = 0
 				vm.Running = false
 				vm.push(0)
@@ -2671,6 +2676,156 @@ func (vm *VM) execSyscall(sysId byte) error {
 		}
 		vis := vm.pal4Render3D(vm.Memory[bufAddr:bufAddr+uint32(totalBytes)], iw, ih, camAddr, primsAddr, icnt)
 		vm.push(uint32(vis))
+
+	case SysCommonSize:
+		if len(vm.CommonBuf) == 0 {
+			vm.CommonBuf = make([]byte, LakatosCommonBufSize)
+		}
+		vm.push(uint32(len(vm.CommonBuf)))
+
+	case SysCommonRead:
+		ln, _ := vm.pop()
+		dstAddr, _ := vm.pop()
+		off, err := vm.pop()
+		if err != nil {
+			return err
+		}
+		iln := int(int32(ln))
+		ioff := int(int32(off))
+		if iln <= 0 {
+			vm.push(0)
+			return nil
+		}
+		if err := vm.checkAddr(dstAddr, iln); err != nil {
+			return err
+		}
+		if len(vm.CommonBuf) == 0 {
+			vm.CommonBuf = make([]byte, LakatosCommonBufSize)
+		}
+		if ioff < 0 || ioff >= len(vm.CommonBuf) {
+			vm.push(0)
+			return nil
+		}
+		n := iln
+		if ioff+n > len(vm.CommonBuf) {
+			n = len(vm.CommonBuf) - ioff
+		}
+		copy(vm.Memory[dstAddr:int(dstAddr)+n], vm.CommonBuf[ioff:ioff+n])
+		vm.push(uint32(n))
+
+	case SysCommonWrite:
+		ln, _ := vm.pop()
+		srcAddr, _ := vm.pop()
+		off, err := vm.pop()
+		if err != nil {
+			return err
+		}
+		iln := int(int32(ln))
+		ioff := int(int32(off))
+		if iln <= 0 {
+			vm.push(0)
+			return nil
+		}
+		if err := vm.checkAddr(srcAddr, iln); err != nil {
+			return err
+		}
+		if len(vm.CommonBuf) == 0 {
+			vm.CommonBuf = make([]byte, LakatosCommonBufSize)
+		}
+		if ioff < 0 || ioff >= len(vm.CommonBuf) {
+			vm.push(0)
+			return nil
+		}
+		n := iln
+		if ioff+n > len(vm.CommonBuf) {
+			n = len(vm.CommonBuf) - ioff
+		}
+		copy(vm.CommonBuf[ioff:ioff+n], vm.Memory[srcAddr:int(srcAddr)+n])
+		vm.push(uint32(n))
+
+	case SysRunSubApp:
+		arg, err := vm.popSliceString()
+		if err != nil {
+			return err
+		}
+		nameOrPath, err := vm.popSliceString()
+		if err != nil {
+			return err
+		}
+		if vm.VfsRoot == "" || nameOrPath == "" {
+			vm.push(0xFFFFFFFF)
+			return nil
+		}
+		var hostPath string
+		if strings.HasPrefix(nameOrPath, "/") {
+			cand := filepath.Join(vm.VfsRoot, filepath.Clean(nameOrPath))
+			if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+				hostPath = cand
+			}
+		} else {
+			fn := nameOrPath
+			if !strings.Contains(fn, ".") {
+				fn += ".sapp"
+			}
+			for _, dir := range []string{"/sd/subapps/", "/net/subapps/", "/flash/subapps/"} {
+				cand := filepath.Join(vm.VfsRoot, filepath.Clean(dir+fn))
+				if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+					hostPath = cand
+					break
+				}
+			}
+		}
+		if hostPath == "" {
+			vm.push(0xFFFFFFFF)
+			return nil
+		}
+		sappBytes, err := os.ReadFile(hostPath)
+		if err != nil {
+			vm.push(0xFFFFFFFF)
+			return nil
+		}
+		childVM, err := NewVM(sappBytes)
+		if err != nil {
+			vm.push(0xFFFFFFFF)
+			return nil
+		}
+		if len(vm.CommonBuf) == 0 {
+			vm.CommonBuf = make([]byte, LakatosCommonBufSize)
+		}
+		childVM.VfsRoot = vm.VfsRoot
+		childVM.CommonBuf = vm.CommonBuf
+		childVM.Screen = vm.Screen
+		childVM.TouchQueue = vm.TouchQueue
+		childVM.VirtualMs = vm.VirtualMs
+		childVM.AirportCode = vm.AirportCode
+		childVM.DeviceName = vm.DeviceName
+		childVM.SerialNumber = vm.SerialNumber
+		childVM.ShUrl = vm.ShUrl
+		childVM.Stdout = vm.Stdout
+		childVM.CornerSize = vm.CornerSize
+		childVM.AppArg = arg
+		if vm.MaxInstructions > 0 {
+			rem := vm.MaxInstructions - vm.InstructionCount
+			if rem <= 0 {
+				rem = 1
+			}
+			childVM.MaxInstructions = rem
+		}
+		subExit, runErr := childVM.Run()
+		vm.Screen = childVM.Screen
+		vm.TouchQueue = childVM.TouchQueue
+		vm.VirtualMs = childVM.VirtualMs
+		vm.InstructionCount += childVM.InstructionCount
+		if childVM.CornerExited {
+			vm.CornerExited = true
+			vm.ExitCode = 0
+			vm.Running = false
+		}
+		if runErr != nil {
+			vm.push(0xFFFFFFFF)
+		} else {
+			vm.push(uint32(int32(subExit)))
+		}
 
 	default:
 		return vm.errf("unimplemented syscall 0x%02X", sysId)

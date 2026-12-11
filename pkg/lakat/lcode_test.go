@@ -1773,6 +1773,100 @@ func TestClearSubApps(t *testing.T) {
 	}
 }
 
+func TestShellAndBinSubApps(t *testing.T) {
+	tmpVfs := t.TempDir()
+	binDir := filepath.Join(tmpVfs, "sd", "bin")
+	if err := os.MkdirAll(binDir, 0755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	cmds := []string{"ls", "cp", "mv", "rm", "cat", "mkdir", "rmdir", "echo"}
+	for _, name := range cmds {
+		srcPath := fmt.Sprintf("../../shbin/%s/%s.lgolf", name, name)
+		srcBytes, err := os.ReadFile(srcPath)
+		if err != nil {
+			t.Fatalf("ReadFile %s: %v", srcPath, err)
+		}
+		sapp, asmText, err := CompileToLapp(name, string(srcBytes))
+		if err != nil {
+			t.Fatalf("CompileToLapp %s: %v\nASM:\n%s", name, err, asmText)
+		}
+		if err := os.WriteFile(filepath.Join(binDir, name+".sapp"), sapp, 0644); err != nil {
+			t.Fatalf("WriteFile %s: %v", name, err)
+		}
+	}
+
+	shSrc, err := os.ReadFile("../../apps/shell/shell.lgolf")
+	if err != nil {
+		t.Fatalf("ReadFile shell.lgolf: %v", err)
+	}
+	shLapp, asmText, err := CompileToLapp("shell", string(shSrc))
+	if err != nil {
+		t.Fatalf("CompileToLapp shell: %v\nASM:\n%s", err, asmText)
+	}
+
+	// Test nested LGolf -> LGolf subapps + 4 KB Common Buffer IPC directly
+	driverSrc := `package main
+import "shcomm"
+func runCmd(path string, a0 string, a1 string, a2 string, argc int) int {
+	var b0 [64]byte
+	var b1 [64]byte
+	var b2 [64]byte
+	shResetCall()
+	shSetStr(int(&b0[0]), a0, 64)
+	shSetStr(int(&b1[0]), a1, 64)
+	shSetStr(int(&b2[0]), a2, 64)
+	if shPushArg(int(&b0[0])) == 0 { os_exit(20) }
+	if argc > 1 && shPushArg(int(&b1[0])) == 0 { os_exit(21) }
+	if argc > 2 && shPushArg(int(&b2[0])) == 0 { os_exit(22) }
+	return os_run_subapp(path)
+}
+func main() {
+	shInitSession("/sd")
+	if runCmd("/sd/bin/mkdir.sapp", "mkdir", "tdir", "", 2) != 0 { os_exit(10) }
+	if runCmd("/sd/bin/cp.sapp", "cp", "/sd/bin/echo.sapp", "tdir/e1.bin", 3) != 0 { os_exit(11) }
+	if runCmd("/sd/bin/mv.sapp", "mv", "tdir/e1.bin", "tdir/e2.bin", 3) != 0 { os_exit(12) }
+	if runCmd("/sd/bin/ls.sapp", "ls", "-l", "tdir", 3) != 0 { os_exit(13) }
+	if shGetInt(SH_OUTLEN_OFF) <= 0 { os_exit(14) }
+	if runCmd("/sd/bin/rm.sapp", "rm", "-r", "tdir", 3) != 0 { os_exit(15) }
+	os_exit(0)
+}
+`
+	drvLapp, _, err := CompileToLapp("drv", driverSrc)
+	if err != nil {
+		t.Fatalf("CompileToLapp drv: %v", err)
+	}
+	vm, err := NewVM(drvLapp)
+	if err != nil {
+		t.Fatalf("NewVM drv: %v", err)
+	}
+	vm.VfsRoot = tmpVfs
+	vm.MaxInstructions = 4000000
+	rc, err := vm.Run()
+	if err != nil || rc != 0 {
+		t.Fatalf("drv failed: rc=%d err=%v", rc, err)
+	}
+	if _, err := os.Stat(filepath.Join(tmpVfs, "sd", "tdir")); !os.IsNotExist(err) {
+		t.Fatalf("expected tdir to be removed by rm -r")
+	}
+
+	// Smoke-boot shell.lapp and exit via NW corner wedge
+	shVM, err := NewVM(shLapp)
+	if err != nil {
+		t.Fatalf("NewVM shell: %v", err)
+	}
+	shVM.VfsRoot = tmpVfs
+	shVM.MaxInstructions = 2000000
+	shVM.TouchQueue = []TouchEvent{{Touched: true, X: 5, Y: 5}, {Touched: false, X: 5, Y: 5}}
+	if _, err := shVM.Run(); err != nil {
+		t.Fatalf("shell Run: %v", err)
+	}
+	if shVM.Running {
+		t.Fatalf("expected shell to exit on corner tap")
+	}
+}
+
+
 
 
 

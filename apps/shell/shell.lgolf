@@ -1,0 +1,1371 @@
+package main
+
+import "wedge"
+import "shcomm"
+
+// ============================================================================
+// Lakatos Shell (`apps/shell/shell.lgolf` -> `/sd/apps/shell.lapp`)
+// - Interactive UNIX-style shell for Lakatos VFS (/sd, /flash, /net)
+// - Dispatches external LGolf command subapps from /{sd,net,flash}/bin/*.sapp
+//   (completely separate from /{sd,net,flash}/subapps/*.sapp used by ambient)
+// - Passes cwd & argc/argv and collects tagged stdout/stderr via 4 KB Common
+//   Buffer (`os_common_read` / `os_common_write` in `apps/lib/shcomm.lgolf`)
+// - 4-row, 29x30 px resistive-touch keyboard (lowercase/CAPS + [123] symbols)
+// ============================================================================
+
+const (
+	SCREEN_W = 320
+	SCREEN_H = 240
+	TOP_H    = 16
+
+	CELL_W = 6
+	CELL_H = 10
+	COLS   = 52
+
+	KB_Y      = 120
+	KB_ROWS   = 4
+	KB_COLS   = 11
+	KEY_W     = 29
+	KEY_H     = 30
+	KB_LEFT_X = 1
+
+	KEY_BS   = 8
+	KEY_CAPS = 1
+	KEY_MODE = 2
+
+	MAX_HIST    = 64
+	HIST_STRIDE = 54
+	EDIT_MAX    = 112
+
+	GLOB_ESC       = 31
+	MAX_GLOB_DIR   = 96
+	MAX_GLOB_ITEMS = 64
+	GLOB_HALF_CAP  = 1536
+
+	COL_BG      = 0x0841
+	COL_TOP_BG  = 0x10A3
+	COL_KB_BG   = 0x1082
+	COL_KEY_LET = 0x18E3
+	COL_KEY_SYM = 0x2901
+	COL_KEY_NUM = 0x1145
+	COL_KEY_ACT = 0x2124
+	COL_KEY_EXE = 0x0360
+	COL_KEY_BS  = 0x4800
+
+	COL_PROMPT = 0xFFE0
+	COL_OUT    = 0xFFFF
+	COL_DIR    = 0x07FF
+	COL_INFO   = 0x07E0
+	COL_ERR    = 0xF986
+	COL_CURSOR = 0x07E0
+)
+
+var histBuf [3456]byte // 64 * 54
+var histCol [64]uint16
+var histCount int = 0
+var histScroll int = 0
+
+var editBuf [120]byte
+var editLen int = 0
+var editCur int = 0
+
+var kbVisible int = 1
+var kbPage int = 0
+var kbCaps int = 0
+var kbMap [88]byte
+
+var cwdCache [128]byte
+var ioChunk [512]byte
+var lineScratch [160]byte
+var statTmp [88]byte
+var globDirEnts [8536]byte // (MAX_GLOB_DIR + 1) * 88 = 97 * 88
+var globSortIdx [96]int16
+var globPool [3072]byte // 2 * GLOB_HALF_CAP ping-pong prefix buffers
+var globOff [128]int16  // [0..63] half 0 offsets, [64..127] half 1 offsets
+var redirMode int = 0
+var redirPath [128]byte
+var redirLen int = 0
+
+func initKeyboardMap() {
+	// Plane 0 (4x11, 29x30 px):
+	//   Row 0: q w e r t y u i o p /
+	//   Row 1: a s d f g h j k l . -
+	//   Row 2: [CAP] z x c v b n m _ ~ [BS]
+	//   Row 3: [123 x2] [SPC x7] [EXE x2]
+	// Plane 1 (4x11, 29x30 px):
+	//   Row 0: 1 2 3 4 5 6 7 8 9 0 -
+	//   Row 1: / . _ ~ + = * ? : ; \
+	//   Row 2: " ' ( ) [ ] < > | $ [BS]
+	//   Row 3: [abc x2] [SPC x7] [EXE x2]
+	// Encodings: 'C'=KEY_CAPS, 'M'=KEY_MODE, 'B'=KEY_BS, 'N'='\n', 'Q'='"', 'Y'='\\'
+	kStr := "qwertyuiop/asdfghjkl.-Czxcvbnm_~BMM       NN1234567890-/._~+=*?:;YQ'()[]<>|$BMM       NN"
+	var i int
+	var ch int
+	for i = 0; i < 88; i = i + 1 {
+		ch = int(kStr[i])
+		if ch == 'C' {
+			ch = KEY_CAPS
+		} else if ch == 'M' {
+			ch = KEY_MODE
+		} else if ch == 'B' {
+			ch = KEY_BS
+		} else if ch == 'N' {
+			ch = '\n'
+		} else if ch == 'Q' {
+			ch = '"'
+		} else if ch == 'Y' {
+			ch = '\\'
+		}
+		kbMap[i] = byte(ch)
+	}
+}
+
+func pushHistSpan(addr int, lenBytes int, col int) {
+	var i int
+	if histCount >= MAX_HIST {
+		for i = 0; i < MAX_HIST-1; i = i + 1 {
+			memcpy(int(&histBuf[i*HIST_STRIDE]), int(&histBuf[(i+1)*HIST_STRIDE]), HIST_STRIDE)
+			histCol[i] = histCol[i+1]
+		}
+		histCount = MAX_HIST - 1
+	}
+	dst := int(&histBuf[histCount*HIST_STRIDE])
+	if lenBytes > COLS {
+		lenBytes = COLS
+	}
+	if lenBytes > 0 {
+		memcpy(dst, addr, lenBytes)
+	}
+	poke1(dst+lenBytes, 0)
+	histCol[histCount] = uint16(col)
+	histCount = histCount + 1
+	histScroll = 0
+}
+
+func pushHistAddr(addr int, col int) {
+	total := shCstrLen(addr, 512)
+	if total == 0 {
+		pushHistSpan(addr, 0, col)
+		return
+	}
+	off := 0
+	var chunk int
+	for off < total {
+		chunk = total - off
+		if chunk > COLS {
+			chunk = COLS
+		}
+		pushHistSpan(addr+off, chunk, col)
+		off = off + chunk
+	}
+}
+
+func pushHistStr(s string, col int) {
+	shSetStr(int(&lineScratch[0]), s, 160)
+	pushHistAddr(int(&lineScratch[0]), col)
+}
+
+func drawAsciiBytes(x int, y int, addr int, maxChars int, fg int, bg int) {
+	i := 0
+	var ch int
+	for i < maxChars {
+		ch = peek1(addr + i)
+		if ch == 0 {
+			break
+		}
+		if ch < 32 || ch > 126 {
+			ch = '?'
+		}
+		tft_draw_char(x+i*CELL_W, y, ch, fg, bg, 1)
+		i = i + 1
+	}
+}
+
+func drawTopBar() {
+	shGetCwd(int(&cwdCache[0]), 128)
+	tft_fill_rect(0, 0, SCREEN_W, TOP_H, COL_TOP_BG)
+	tft_draw_fast_hline(0, TOP_H-1, SCREEN_W, 0x39E7)
+	DrawExitWedge()
+	tx := CornerSize() + 4
+	if tx < 18 {
+		tx = 18
+	}
+	tft_set_text_color(COL_INFO, COL_TOP_BG)
+	tft_draw_string("SH", tx, 4, 1)
+	drawAsciiBytes(tx+16, 4, int(&cwdCache[0]), 23, COL_DIR, COL_TOP_BG)
+
+	tft_set_text_datum(MC_DATUM)
+	tft_fill_rect(180, 1, 24, 14, 0x2124)
+	tft_draw_rect(180, 1, 24, 14, 0x5ACB)
+	tft_set_text_color(WHITE, 0x2124)
+	tft_draw_string("UP", 192, 8, 1)
+
+	tft_fill_rect(206, 1, 24, 14, 0x2124)
+	tft_draw_rect(206, 1, 24, 14, 0x5ACB)
+	tft_draw_string("DN", 218, 8, 1)
+
+	tft_fill_rect(232, 1, 42, 14, 0x2124)
+	tft_draw_rect(232, 1, 42, 14, 0x5ACB)
+	tft_set_text_color(YELLOW, 0x2124)
+	tft_draw_string("CLR", 253, 8, 1)
+
+	kbBg := 0x2124
+	if kbVisible == 0 {
+		kbBg = 0x0360
+	}
+	tft_fill_rect(276, 1, 42, 14, kbBg)
+	tft_draw_rect(276, 1, 42, 14, 0x5ACB)
+	tft_set_text_color(WHITE, kbBg)
+	tft_draw_string("KB", 297, 8, 1)
+	tft_set_text_datum(TL_DATUM)
+}
+
+func drawInputRow() {
+	visRows := 22
+	rowEnd := SCREEN_H
+	if kbVisible != 0 {
+		visRows = 10
+		rowEnd = KB_Y
+	}
+	iy := TOP_H + (visRows-1)*CELL_H
+	tft_fill_rect(0, iy, SCREEN_W, rowEnd-iy, 0x0000)
+
+	tft_draw_char(4, iy+1, '$', COL_INFO, 0x0000, 1)
+	tft_draw_char(4+CELL_W, iy+1, ' ', COL_INFO, 0x0000, 1)
+	pfxLen := 2
+	avail := COLS - pfxLen
+	viewStart := 0
+	if editCur >= avail {
+		viewStart = editCur - avail + 1
+	}
+	rem := editLen - viewStart
+	if rem > avail {
+		rem = avail
+	}
+	if rem > 0 {
+		drawAsciiBytes(4+pfxLen*CELL_W, iy+1, int(&editBuf[viewStart]), rem, COL_PROMPT, 0x0000)
+	}
+	curCol := pfxLen + (editCur - viewStart)
+	if curCol >= 0 && curCol < COLS {
+		tft_fill_rect(4+curCol*CELL_W, iy+9, CELL_W, 2, COL_CURSOR)
+	}
+}
+
+func drawTranscript() {
+	histRows := 21
+	transH := SCREEN_H - TOP_H
+	if kbVisible != 0 {
+		histRows = 9
+		transH = KB_Y - TOP_H
+	}
+	tft_fill_rect(0, TOP_H, SCREEN_W, transH-CELL_H, COL_BG)
+
+	if histScroll > histCount-histRows {
+		histScroll = histCount - histRows
+	}
+	if histScroll < 0 {
+		histScroll = 0
+	}
+	endIdx := histCount - histScroll
+	startIdx := endIdx - histRows
+	if startIdx < 0 {
+		startIdx = 0
+	}
+	var i int
+	for i = startIdx; i < endIdx; i = i + 1 {
+		drawAsciiBytes(4, TOP_H+(i-startIdx)*CELL_H+1, int(&histBuf[i*HIST_STRIDE]), COLS, int(histCol[i]), COL_BG)
+	}
+	drawInputRow()
+}
+
+func keyEffectiveChar(raw int) int {
+	if kbPage == 0 && kbCaps != 0 && raw >= 'a' && raw <= 'z' {
+		return raw - 32
+	}
+	return raw
+}
+
+func drawOneKey(r int, c int, flash int) {
+	base := kbPage*44 + r*KB_COLS
+	code := int(kbMap[base+c])
+	c0 := c
+	c1 := c
+	if code == ' ' || code == '\n' || code == KEY_MODE {
+		for c0 > 0 && int(kbMap[base+c0-1]) == code {
+			c0 = c0 - 1
+		}
+		for c1 < KB_COLS-1 && int(kbMap[base+c1+1]) == code {
+			c1 = c1 + 1
+		}
+	}
+	kx := KB_LEFT_X + c0*KEY_W
+	kw := (c1 - c0 + 1) * KEY_W
+	ky := KB_Y + r*KEY_H
+
+	bg := COL_KEY_LET
+	fg := WHITE
+	border := 0x4228
+
+	if kbPage == 1 {
+		if r == 0 && c < 10 {
+			bg = COL_KEY_NUM
+			fg = CYAN
+			border = 0x3A92
+		} else {
+			bg = COL_KEY_SYM
+			fg = 0xFD20
+			border = 0x738E
+		}
+	} else if !(code >= 'a' && code <= 'z') {
+		bg = COL_KEY_SYM
+		fg = 0xFD20
+		border = 0x738E
+	}
+
+	if code == KEY_CAPS {
+		bg = 0x2124
+		fg = WHITE
+		border = 0x6B6D
+		if kbCaps != 0 {
+			bg = 0x0360
+			border = GREEN
+		}
+	} else if code == KEY_MODE {
+		if kbPage == 0 {
+			bg = 0x3900
+			fg = 0xFD20
+			border = 0xFD20
+		} else {
+			bg = 0x0290
+			fg = CYAN
+			border = CYAN
+		}
+	} else if code == KEY_BS {
+		bg = COL_KEY_BS
+		fg = WHITE
+		border = RED
+	} else if code == ' ' {
+		bg = COL_KEY_ACT
+		fg = WHITE
+		border = 0x6B6D
+	} else if code == '\n' {
+		bg = COL_KEY_EXE
+		fg = WHITE
+		border = GREEN
+	}
+	if flash != 0 {
+		bg = 0x6B6D
+		fg = WHITE
+	}
+
+	tft_fill_rect(kx+1, ky+1, kw-2, KEY_H-2, bg)
+	tft_draw_rect(kx+1, ky+1, kw-2, KEY_H-2, border)
+
+	if code == ' ' || code == '\n' || code == KEY_MODE || code == KEY_CAPS || code == KEY_BS {
+		tft_set_text_datum(MC_DATUM)
+		tft_set_text_color(fg, bg)
+		if code == ' ' {
+			tft_draw_string("SPC", kx+kw/2, ky+KEY_H/2, 1)
+		} else if code == '\n' {
+			tft_draw_string("EXE", kx+kw/2, ky+KEY_H/2, 1)
+		} else if code == KEY_BS {
+			tft_draw_string("BS", kx+kw/2, ky+KEY_H/2, 1)
+		} else if code == KEY_CAPS {
+			tft_draw_string("CAP", kx+kw/2, ky+KEY_H/2, 1)
+		} else if kbPage == 0 {
+			tft_draw_string("123", kx+kw/2, ky+KEY_H/2, 1)
+		} else {
+			tft_draw_string("abc", kx+kw/2, ky+KEY_H/2, 1)
+		}
+		tft_set_text_datum(TL_DATUM)
+	} else {
+		ch := keyEffectiveChar(code)
+		tft_draw_char(kx+(kw-12)/2, ky+(KEY_H-16)/2, ch, fg, bg, 2)
+	}
+}
+
+func drawKeyboard() {
+	if kbVisible == 0 {
+		return
+	}
+	tft_fill_rect(0, KB_Y, SCREEN_W, SCREEN_H-KB_Y, COL_KB_BG)
+	tft_draw_fast_hline(0, KB_Y, SCREEN_W, 0x4A69)
+	var r int
+	var c int
+	for r = 0; r < KB_ROWS; r = r + 1 {
+		for c = 0; c < KB_COLS; c = c + 1 {
+			if c == 0 || kbMap[kbPage*44+r*KB_COLS+c] != kbMap[kbPage*44+r*KB_COLS+c-1] {
+				drawOneKey(r, c, 0)
+			}
+		}
+	}
+}
+
+func isValidDir(pathAddr int) int {
+	if shCstrEqStr(pathAddr, "/") != 0 || shCstrEqStr(pathAddr, "/sd") != 0 || shCstrEqStr(pathAddr, "/flash") != 0 || shCstrEqStr(pathAddr, "/net") != 0 {
+		return 1
+	}
+	n := shCstrLen(pathAddr, 127)
+	var pBuf [128]byte
+	memcpy(int(&pBuf[0]), pathAddr, n)
+	pBuf[n] = 0
+	if fs_stat(pBuf[0:n], &statTmp[0]) != 0 && statTmp[SH_FS_DIR_OFF] != 0 {
+		return 1
+	}
+	if fs_ls(pBuf[0:n], &statTmp[0], 1) >= 0 {
+		return 1
+	}
+	return 0
+}
+
+func drainCommonOutput() {
+	total := shGetInt(SH_OUTLEN_OFF)
+	if total <= 0 {
+		if redirMode == 1 && redirLen > 0 {
+			if fs_write(redirPath[0:redirLen], &ioChunk[0], 0) == 0 {
+				pushHistStr("sh: redirect write failed", COL_ERR)
+			}
+		}
+		return
+	}
+	if total > SH_OUT_CAP {
+		total = SH_OUT_CAP
+	}
+	fileOff := 0
+	wroteFirst := 0
+	if redirMode == 2 && redirLen > 0 {
+		if fs_stat(redirPath[0:redirLen], &statTmp[0]) != 0 {
+			fileOff = peek4(int(&statTmp[SH_FS_SIZE_OFF]))
+			wroteFirst = 1
+		}
+	}
+
+	var lineBuf [164]byte
+	lineLen := 0
+	lineCol := COL_OUT
+	atLineStart := 1
+	off := 0
+	var chunk int
+	var i int
+	var ch int
+	var ok int
+	for off < total {
+		chunk = total - off
+		if chunk > 512 {
+			chunk = 512
+		}
+		os_common_read(SH_OUT_OFF+off, int(&ioChunk[0]), chunk)
+		for i = 0; i < chunk; i = i + 1 {
+			ch = int(ioChunk[i])
+			if atLineStart != 0 {
+				atLineStart = 0
+				if ch == SH_TAG_ERR {
+					lineCol = COL_ERR
+					continue
+				} else if ch == SH_TAG_DIR {
+					lineCol = COL_DIR
+					continue
+				} else if ch == SH_TAG_INFO {
+					lineCol = COL_INFO
+					continue
+				}
+			}
+			if ch == '\r' {
+				continue
+			}
+			if ch == '\n' {
+				lineBuf[lineLen] = 0
+				if redirMode != 0 && redirLen > 0 && lineCol != COL_ERR {
+					lineBuf[lineLen] = '\n'
+					if wroteFirst == 0 {
+						ok = fs_write(redirPath[0:redirLen], &lineBuf[0], lineLen+1)
+						wroteFirst = 1
+					} else {
+						ok = fs_write_at(redirPath[0:redirLen], fileOff, &lineBuf[0], lineLen+1)
+					}
+					fileOff = fileOff + lineLen + 1
+					if ok == 0 {
+						pushHistStr("sh: redirect write failed", COL_ERR)
+						redirMode = 0
+					}
+				} else {
+					pushHistAddr(int(&lineBuf[0]), lineCol)
+				}
+				lineLen = 0
+				lineCol = COL_OUT
+				atLineStart = 1
+			} else if lineLen < 158 {
+				lineBuf[lineLen] = byte(ch)
+				lineLen = lineLen + 1
+			}
+		}
+		off = off + chunk
+	}
+	if lineLen > 0 {
+		lineBuf[lineLen] = 0
+		if redirMode != 0 && redirLen > 0 && lineCol != COL_ERR {
+			if wroteFirst == 0 {
+				fs_write(redirPath[0:redirLen], &lineBuf[0], lineLen)
+			} else {
+				fs_write_at(redirPath[0:redirLen], fileOff, &lineBuf[0], lineLen)
+			}
+		} else {
+			pushHistAddr(int(&lineBuf[0]), lineCol)
+		}
+	}
+}
+
+func listBinCommands(dirPath string, pos int) int {
+	n := fs_ls(dirPath, &globDirEnts[0], 32)
+	var i int
+	var j int
+	var base int
+	var nmLen int
+	for i = 0; i < n; i = i + 1 {
+		base = int(&globDirEnts[i*SH_FS_ENT_SZ])
+		if peek1(base+SH_FS_DIR_OFF) != 0 {
+			continue
+		}
+		nmLen = shCstrLen(base, 63)
+		if nmLen > 5 && peek1(base+nmLen-5) == '.' && peek1(base+nmLen-4) == 's' && peek1(base+nmLen-3) == 'a' && peek1(base+nmLen-2) == 'p' && peek1(base+nmLen-1) == 'p' {
+			if pos > 0 {
+				pos = shAppendByte(int(&lineScratch[0]), pos, ' ', 160)
+			}
+			for j = 0; j < nmLen-5 && pos < 155; j = j + 1 {
+				pos = shAppendByte(int(&lineScratch[0]), pos, peek1(base+j), 160)
+			}
+		}
+	}
+	return pos
+}
+
+func resolveBinSubapp(cmdAddr int, outPath int) int {
+	var cand [128]byte
+	var hasSlash int = 0
+	n := shCstrLen(cmdAddr, 80)
+	var i int
+	for i = 0; i < n; i = i + 1 {
+		if peek1(cmdAddr+i) == '/' {
+			hasSlash = 1
+		}
+	}
+	var pLen int
+	if hasSlash != 0 {
+		pLen = shResolvePath(cmdAddr, int(&cand[0]))
+		if fs_stat(cand[0:pLen], &statTmp[0]) != 0 && statTmp[SH_FS_DIR_OFF] == 0 {
+			return shAppendCStr(outPath, 0, int(&cand[0]), 128)
+		}
+		pLen = shAppendStr(int(&cand[0]), pLen, ".sapp", 128)
+		if fs_stat(cand[0:pLen], &statTmp[0]) != 0 && statTmp[SH_FS_DIR_OFF] == 0 {
+			return shAppendCStr(outPath, 0, int(&cand[0]), 128)
+		}
+		return 0
+	}
+
+	var step int
+	for step = 0; step < 3; step = step + 1 {
+		if step == 0 {
+			pLen = shSetStr(int(&cand[0]), "/sd/bin/", 128)
+		} else if step == 1 {
+			pLen = shSetStr(int(&cand[0]), "/net/bin/", 128)
+		} else {
+			pLen = shSetStr(int(&cand[0]), "/flash/bin/", 128)
+		}
+		pLen = shAppendCStr(int(&cand[0]), pLen, cmdAddr, 128)
+		pLen = shAppendStr(int(&cand[0]), pLen, ".sapp", 128)
+		if fs_stat(cand[0:pLen], &statTmp[0]) != 0 && statTmp[SH_FS_DIR_OFF] == 0 {
+			return shAppendCStr(outPath, 0, int(&cand[0]), 128)
+		}
+	}
+	return 0
+}
+
+func unescapeGlobSpan(srcAddr int, srcLen int, dstAddr int, capLen int) int {
+	outLen := 0
+	i := 0
+	var ch int
+	for i < srcLen {
+		ch = peek1(srcAddr + i)
+		if ch == GLOB_ESC && i+1 < srcLen {
+			i = i + 1
+			ch = peek1(srcAddr + i)
+		}
+		if outLen >= capLen-1 {
+			poke1(dstAddr+outLen, 0)
+			return -1
+		}
+		poke1(dstAddr+outLen, ch)
+		outLen = outLen + 1
+		i = i + 1
+	}
+	poke1(dstAddr+outLen, 0)
+	return outLen
+}
+
+func spanHasWildcard(addr int, ln int) int {
+	i := 0
+	var ch int
+	for i < ln {
+		ch = peek1(addr + i)
+		if ch == GLOB_ESC {
+			i = i + 2
+			continue
+		}
+		if ch == '*' || ch == '?' || ch == '[' {
+			return 1
+		}
+		i = i + 1
+	}
+	return 0
+}
+
+func matchCharClass(patAddr int, pi int, patLen int, sc int) int {
+	k := pi + 1
+	neg := 0
+	if k < patLen && (peek1(patAddr+k) == '!' || peek1(patAddr+k) == '^') {
+		neg = 1
+		k = k + 1
+	}
+	firstPos := k
+	endBr := -1
+	m := firstPos
+	for m < patLen {
+		if peek1(patAddr+m) == GLOB_ESC && m+1 < patLen {
+			m = m + 2
+			continue
+		}
+		if peek1(patAddr+m) == ']' && m > firstPos {
+			endBr = m
+			break
+		}
+		m = m + 1
+	}
+	if endBr < 0 {
+		if sc == '[' {
+			return pi + 1
+		}
+		return -1
+	}
+	matched := 0
+	m = firstPos
+	var c1 int
+	var c2 int
+	for m < endBr {
+		c1 = peek1(patAddr + m)
+		if c1 == GLOB_ESC && m+1 < endBr {
+			m = m + 1
+			c1 = peek1(patAddr + m)
+		}
+		m = m + 1
+		if m+1 < endBr && peek1(patAddr+m) == '-' {
+			m = m + 1
+			c2 = peek1(patAddr + m)
+			if c2 == GLOB_ESC && m+1 < endBr {
+				m = m + 1
+				c2 = peek1(patAddr + m)
+			}
+			m = m + 1
+			if sc >= c1 && sc <= c2 {
+				matched = 1
+			}
+		} else {
+			if sc == c1 {
+				matched = 1
+			}
+		}
+	}
+	if (matched != 0) != (neg != 0) {
+		return endBr + 1
+	}
+	return -1
+}
+
+func globMatchSeg(patAddr int, patLen int, nameAddr int) int {
+	nameLen := shCstrLen(nameAddr, 64)
+	if (nameLen == 1 && peek1(nameAddr) == '.') || (nameLen == 2 && peek1(nameAddr) == '.' && peek1(nameAddr+1) == '.') {
+		return 0
+	}
+	if nameLen > 0 && peek1(nameAddr) == '.' {
+		if !((patLen >= 1 && peek1(patAddr) == '.') || (patLen >= 2 && peek1(patAddr) == GLOB_ESC && peek1(patAddr+1) == '.')) {
+			return 0
+		}
+	}
+	pi := 0
+	si := 0
+	starPi := -1
+	starSi := 0
+	var pCh int
+	var sCh int
+	var nextPi int
+	for si < nameLen {
+		sCh = peek1(nameAddr + si)
+		nextPi = -1
+		if pi < patLen {
+			pCh = peek1(patAddr + pi)
+			if pCh == '*' {
+				starPi = pi
+				starSi = si
+				pi = pi + 1
+				continue
+			} else if pCh == '?' {
+				nextPi = pi + 1
+			} else if pCh == '[' {
+				nextPi = matchCharClass(patAddr, pi, patLen, sCh)
+			} else if pCh == GLOB_ESC && pi+1 < patLen {
+				if peek1(patAddr+pi+1) == sCh {
+					nextPi = pi + 2
+				}
+			} else if pCh == sCh {
+				nextPi = pi + 1
+			}
+		}
+		if nextPi >= 0 {
+			pi = nextPi
+			si = si + 1
+		} else if starPi >= 0 {
+			pi = starPi + 1
+			starSi = starSi + 1
+			si = starSi
+		} else {
+			return 0
+		}
+	}
+	for pi < patLen && peek1(patAddr+pi) == '*' {
+		pi = pi + 1
+	}
+	if pi == patLen {
+		return 1
+	}
+	return 0
+}
+
+func globPoolPush(half int, cnt int, used int, strAddr int) int {
+	n := shCstrLen(strAddr, SH_MAX_ARG_LEN+2)
+	if cnt >= MAX_GLOB_ITEMS || n > SH_MAX_ARG_LEN || used+n+1 > GLOB_HALF_CAP {
+		return -1
+	}
+	base := int(&globPool[half*GLOB_HALF_CAP])
+	globOff[half*MAX_GLOB_ITEMS+cnt] = used
+	if n > 0 {
+		memcpy(base+used, strAddr, n)
+	}
+	poke1(base+used+n, 0)
+	return used + n + 1
+}
+
+func listDirForGlob(vfsDirAddr int) int {
+	if shCstrEqStr(vfsDirAddr, "/") != 0 {
+		nRoot := fs_ls("/", &globDirEnts[0], MAX_GLOB_DIR+1)
+		if nRoot > 0 {
+			return nRoot
+		}
+		memset(int(&globDirEnts[0]), 0, 3*SH_FS_ENT_SZ)
+		shSetStr(int(&globDirEnts[0]), "flash", 64)
+		globDirEnts[SH_FS_DIR_OFF] = 1
+		shSetStr(int(&globDirEnts[SH_FS_ENT_SZ]), "sd", 64)
+		globDirEnts[SH_FS_ENT_SZ+SH_FS_DIR_OFF] = 1
+		shSetStr(int(&globDirEnts[2*SH_FS_ENT_SZ]), "net", 64)
+		globDirEnts[2*SH_FS_ENT_SZ+SH_FS_DIR_OFF] = 1
+		return 3
+	}
+	var pBuf [128]byte
+	pLen := shAppendCStr(int(&pBuf[0]), 0, vfsDirAddr, 128)
+	return fs_ls(pBuf[0:pLen], &globDirEnts[0], MAX_GLOB_DIR+1)
+}
+
+// Expands rawAddr[0..rawLen) (with GLOB_ESC markers) and either pushes to argv
+// (isRedir == 0) or stores resolved redirect target (isRedir != 0).
+// Returns 1 on success, 0 on error (already reported to transcript).
+func expandAndPushToken(rawAddr int, rawLen int, hasGlob int, isRedir int) int {
+	var unesc [128]byte
+	var segUnesc [128]byte
+	var vfsDir [128]byte
+	var cand [128]byte
+
+	if hasGlob == 0 {
+		if unescapeGlobSpan(rawAddr, rawLen, int(&unesc[0]), 128) < 0 {
+			pushHistStr("sh: argument too long (out of memory)", COL_ERR)
+			return 0
+		}
+		if isRedir != 0 {
+			redirLen = shResolvePath(int(&unesc[0]), int(&redirPath[0]))
+			return 1
+		}
+		if shPushArg(int(&unesc[0])) == 0 {
+			pushHistStr("sh: argument list too long (out of memory)", COL_ERR)
+			return 0
+		}
+		return 1
+	}
+
+	onlyDirs := 0
+	trimLen := rawLen
+	for trimLen > 1 && peek1(rawAddr+trimLen-1) == '/' {
+		onlyDirs = 1
+		trimLen = trimLen - 1
+	}
+
+	curHalf := 0
+	curCnt := 1
+	curUsed := 0
+	if peek1(rawAddr) == '/' {
+		shSetStr(int(&cand[0]), "/", 128)
+	} else {
+		cand[0] = 0
+	}
+	curUsed = globPoolPush(0, 0, 0, int(&cand[0]))
+
+	pos := 0
+	for pos < trimLen && peek1(rawAddr+pos) == '/' {
+		pos = pos + 1
+	}
+
+	var segStart int
+	var segLen int
+	var isLast int
+	var nextHalf int
+	var nextCnt int
+	var nextUsed int
+	var pi int
+	var pfxAddr int
+	var nEnts int
+	var mCnt int
+	var ei int
+	var ej int
+	var key int
+	var entBase int
+	var cPos int
+
+	for pos < trimLen && curCnt > 0 {
+		segStart = pos
+		for pos < trimLen && peek1(rawAddr+pos) != '/' {
+			if peek1(rawAddr+pos) == GLOB_ESC && pos+1 < trimLen {
+				pos = pos + 2
+			} else {
+				pos = pos + 1
+			}
+		}
+		segLen = pos - segStart
+		for pos < trimLen && peek1(rawAddr+pos) == '/' {
+			pos = pos + 1
+		}
+		isLast = 0
+		if pos >= trimLen {
+			isLast = 1
+		}
+
+		nextHalf = 1 - curHalf
+		nextCnt = 0
+		nextUsed = 0
+
+		if spanHasWildcard(rawAddr+segStart, segLen) == 0 {
+			if unescapeGlobSpan(rawAddr+segStart, segLen, int(&segUnesc[0]), 128) < 0 {
+				pushHistStr("sh: argument too long (out of memory)", COL_ERR)
+				return 0
+			}
+			for pi = 0; pi < curCnt; pi = pi + 1 {
+				pfxAddr = int(&globPool[curHalf*GLOB_HALF_CAP]) + int(globOff[curHalf*MAX_GLOB_ITEMS+pi])
+				cPos = shAppendCStr(int(&cand[0]), 0, pfxAddr, 128)
+				if cPos > 0 && peek1(int(&cand[0])+cPos-1) != '/' {
+					cPos = shAppendByte(int(&cand[0]), cPos, '/', 128)
+				}
+				cPos = shAppendCStr(int(&cand[0]), cPos, int(&segUnesc[0]), 128)
+				if isLast != 0 && onlyDirs != 0 {
+					if isValidDir(int(&cand[0])) == 0 {
+						continue
+					}
+					cPos = shAppendByte(int(&cand[0]), cPos, '/', 128)
+				}
+				nextUsed = globPoolPush(nextHalf, nextCnt, nextUsed, int(&cand[0]))
+				if nextUsed < 0 {
+					pushHistStr("sh: glob argument list too long (out of memory)", COL_ERR)
+					return 0
+				}
+				nextCnt = nextCnt + 1
+			}
+		} else {
+			for pi = 0; pi < curCnt; pi = pi + 1 {
+				pfxAddr = int(&globPool[curHalf*GLOB_HALF_CAP]) + int(globOff[curHalf*MAX_GLOB_ITEMS+pi])
+				if peek1(pfxAddr) == 0 {
+					shGetCwd(int(&vfsDir[0]), 128)
+				} else {
+					shResolvePath(pfxAddr, int(&vfsDir[0]))
+				}
+				nEnts = listDirForGlob(int(&vfsDir[0]))
+				if nEnts > MAX_GLOB_DIR {
+					pushHistStr("sh: glob directory too large (out of memory)", COL_ERR)
+					return 0
+				}
+				if nEnts <= 0 {
+					continue
+				}
+				mCnt = 0
+				for ei = 0; ei < nEnts; ei = ei + 1 {
+					entBase = int(&globDirEnts[ei*SH_FS_ENT_SZ])
+					if (isLast == 0 || onlyDirs != 0) && peek1(entBase+SH_FS_DIR_OFF) == 0 {
+						continue
+					}
+					if globMatchSeg(rawAddr+segStart, segLen, entBase) != 0 {
+						globSortIdx[mCnt] = ei
+						mCnt = mCnt + 1
+					}
+				}
+				for ei = 1; ei < mCnt; ei = ei + 1 {
+					key = int(globSortIdx[ei])
+					ej = ei - 1
+					for ej >= 0 && shCstrCmp(int(&globDirEnts[int(globSortIdx[ej])*SH_FS_ENT_SZ]), int(&globDirEnts[key*SH_FS_ENT_SZ])) > 0 {
+						globSortIdx[ej+1] = globSortIdx[ej]
+						ej = ej - 1
+					}
+					globSortIdx[ej+1] = key
+				}
+				for ei = 0; ei < mCnt; ei = ei + 1 {
+					entBase = int(&globDirEnts[int(globSortIdx[ei])*SH_FS_ENT_SZ])
+					cPos = shAppendCStr(int(&cand[0]), 0, pfxAddr, 128)
+					if cPos > 0 && peek1(int(&cand[0])+cPos-1) != '/' {
+						cPos = shAppendByte(int(&cand[0]), cPos, '/', 128)
+					}
+					cPos = shAppendCStr(int(&cand[0]), cPos, entBase, 128)
+					if isLast != 0 && onlyDirs != 0 {
+						cPos = shAppendByte(int(&cand[0]), cPos, '/', 128)
+					}
+					if cPos >= SH_MAX_ARG_LEN {
+						pushHistStr("sh: glob path too long (out of memory)", COL_ERR)
+						return 0
+					}
+					nextUsed = globPoolPush(nextHalf, nextCnt, nextUsed, int(&cand[0]))
+					if nextUsed < 0 {
+						pushHistStr("sh: glob argument list too long (out of memory)", COL_ERR)
+						return 0
+					}
+					nextCnt = nextCnt + 1
+				}
+			}
+		}
+		curHalf = nextHalf
+		curCnt = nextCnt
+		curUsed = nextUsed
+	}
+
+	if curCnt == 0 {
+		if unescapeGlobSpan(rawAddr, rawLen, int(&unesc[0]), 128) < 0 {
+			pushHistStr("sh: argument too long (out of memory)", COL_ERR)
+			return 0
+		}
+		if isRedir != 0 {
+			redirLen = shResolvePath(int(&unesc[0]), int(&redirPath[0]))
+			return 1
+		}
+		if shPushArg(int(&unesc[0])) == 0 {
+			pushHistStr("sh: argument list too long (out of memory)", COL_ERR)
+			return 0
+		}
+		return 1
+	}
+
+	if isRedir != 0 {
+		if curCnt > 1 {
+			pushHistStr("sh: ambiguous redirect", COL_ERR)
+			return 0
+		}
+		pfxAddr = int(&globPool[curHalf*GLOB_HALF_CAP]) + int(globOff[curHalf*MAX_GLOB_ITEMS])
+		redirLen = shResolvePath(pfxAddr, int(&redirPath[0]))
+		return 1
+	}
+
+	for pi = 0; pi < curCnt; pi = pi + 1 {
+		pfxAddr = int(&globPool[curHalf*GLOB_HALF_CAP]) + int(globOff[curHalf*MAX_GLOB_ITEMS+pi])
+		if shPushArg(pfxAddr) == 0 {
+			pushHistStr("sh: argument list too long (out of memory)", COL_ERR)
+			return 0
+		}
+	}
+	return 1
+}
+
+func parseCommandArgs(lineAddr int) int {
+	var tok [256]byte
+	shResetCall()
+	redirMode = 0
+	redirLen = 0
+	redirPath[0] = 0
+	i := 0
+	wantRedir := 0
+	var ch int
+	var nxt int
+	var quote int
+	var tLen int
+	var hasGlob int
+	var escaped int
+	for {
+		for peek1(lineAddr+i) == ' ' || peek1(lineAddr+i) == '\t' {
+			i = i + 1
+		}
+		ch = peek1(lineAddr + i)
+		if ch == 0 || ch == '#' {
+			break
+		}
+		if ch == '>' {
+			wantRedir = 1
+			i = i + 1
+			if peek1(lineAddr+i) == '>' {
+				wantRedir = 2
+				i = i + 1
+			}
+			continue
+		}
+		tLen = 0
+		quote = 0
+		hasGlob = 0
+		for {
+			ch = peek1(lineAddr + i)
+			if ch == 0 {
+				break
+			}
+			if quote == 0 && (ch == ' ' || ch == '\t' || ch == '>') {
+				break
+			}
+			if quote == 0 && (ch == '"' || ch == '\'') {
+				quote = ch
+				i = i + 1
+				continue
+			}
+			if quote != 0 && ch == quote {
+				quote = 0
+				i = i + 1
+				continue
+			}
+			if quote == 0 && tLen == 0 && ch == '~' {
+				nxt = peek1(lineAddr + i + 1)
+				if nxt == 0 || nxt == '/' || nxt == ' ' || nxt == '\t' || nxt == '>' {
+					tok[0] = '/'
+					tok[1] = 's'
+					tok[2] = 'd'
+					tLen = 3
+					i = i + 1
+					continue
+				}
+			}
+			escaped = 0
+			if ch == '\\' && peek1(lineAddr+i+1) != 0 && quote != '\'' {
+				i = i + 1
+				ch = peek1(lineAddr + i)
+				escaped = 1
+			}
+			if quote != 0 || escaped != 0 {
+				if ch == '*' || ch == '?' || ch == '[' || ch == ']' || ch == GLOB_ESC {
+					if tLen+2 >= 254 {
+						pushHistStr("sh: argument too long (out of memory)", COL_ERR)
+						return -1
+					}
+					tok[tLen] = GLOB_ESC
+					tLen = tLen + 1
+				}
+			} else if ch == '*' || ch == '?' || ch == '[' {
+				hasGlob = 1
+			}
+			if tLen+1 >= 254 {
+				pushHistStr("sh: argument too long (out of memory)", COL_ERR)
+				return -1
+			}
+			tok[tLen] = byte(ch)
+			tLen = tLen + 1
+			i = i + 1
+		}
+		tok[tLen] = 0
+		if wantRedir != 0 {
+			redirMode = wantRedir
+			wantRedir = 0
+			if expandAndPushToken(int(&tok[0]), tLen, hasGlob, 1) == 0 {
+				return -1
+			}
+		} else {
+			if expandAndPushToken(int(&tok[0]), tLen, hasGlob, 0) == 0 {
+				return -1
+			}
+		}
+	}
+	if wantRedir != 0 {
+		pushHistStr("sh: missing redirect filename", COL_ERR)
+		return -1
+	}
+	return shArgc()
+}
+
+func executeSingleCommand(lineAddr int) {
+	var cmd [84]byte
+	var arg1 [128]byte
+	var resolved [128]byte
+	argc := parseCommandArgs(lineAddr)
+	if argc <= 0 {
+		return
+	}
+	shArg(0, int(&cmd[0]), 84)
+
+	if shCstrEqStr(int(&cmd[0]), "exit") != 0 {
+		os_exit(0)
+		return
+	}
+	if shCstrEqStr(int(&cmd[0]), "clear") != 0 || shCstrEqStr(int(&cmd[0]), "cls") != 0 {
+		histCount = 0
+		histScroll = 0
+		return
+	}
+	if shCstrEqStr(int(&cmd[0]), "pwd") != 0 {
+		shGetCwd(int(&resolved[0]), 128)
+		shOutLineAddr(int(&resolved[0]))
+		drainCommonOutput()
+		return
+	}
+	if shCstrEqStr(int(&cmd[0]), "cd") != 0 {
+		if argc > 2 {
+			pushHistStr("cd: too many arguments", COL_ERR)
+			return
+		}
+		if argc < 2 {
+			shSetStr(int(&resolved[0]), "/sd", 128)
+		} else {
+			shArg(1, int(&arg1[0]), 128)
+			if arg1[0] == '~' && (arg1[1] == 0 || arg1[1] == '/') {
+				p := shSetStr(int(&resolved[0]), "/sd", 128)
+				shAppendCStr(int(&resolved[0]), p, int(&arg1[1]), 128)
+				shResolvePath(int(&resolved[0]), int(&arg1[0]))
+				shAppendCStr(int(&resolved[0]), 0, int(&arg1[0]), 128)
+			} else {
+				shResolvePath(int(&arg1[0]), int(&resolved[0]))
+			}
+		}
+		if isValidDir(int(&resolved[0])) == 0 {
+			p := shSetStr(int(&lineScratch[0]), "cd: no such directory: ", 160)
+			shAppendCStr(int(&lineScratch[0]), p, int(&resolved[0]), 160)
+			pushHistAddr(int(&lineScratch[0]), COL_ERR)
+			return
+		}
+		shSetCwd(int(&resolved[0]))
+		return
+	}
+	if shCstrEqStr(int(&cmd[0]), "help") != 0 {
+		pushHistStr("builtins: cd pwd clear help exit", COL_INFO)
+		p := shSetStr(int(&lineScratch[0]), "/bin:", 160)
+		p = listBinCommands("/sd/bin", p)
+		if p <= 5 {
+			p = listBinCommands("/net/bin", p)
+		}
+		if p <= 5 {
+			p = listBinCommands("/flash/bin", p)
+		}
+		if p <= 5 {
+			p = shAppendStr(int(&lineScratch[0]), p, " (none found in /sd/bin)", 160)
+		}
+		pushHistAddr(int(&lineScratch[0]), COL_DIR)
+		return
+	}
+
+	subLen := resolveBinSubapp(int(&cmd[0]), int(&resolved[0]))
+	if subLen <= 0 {
+		p := shSetStr(int(&lineScratch[0]), "sh: command not found: ", 160)
+		shAppendCStr(int(&lineScratch[0]), p, int(&cmd[0]), 160)
+		pushHistAddr(int(&lineScratch[0]), COL_ERR)
+		return
+	}
+
+	rc := os_run_subapp(resolved[0:subLen], "")
+	drainCommonOutput()
+	if rc < 0 && shGetInt(SH_OUTLEN_OFF) == 0 {
+		p := shSetStr(int(&lineScratch[0]), "sh: failed running ", 160)
+		shAppendCStr(int(&lineScratch[0]), p, int(&resolved[0]), 160)
+		pushHistAddr(int(&lineScratch[0]), COL_ERR)
+	}
+}
+
+func submitCommandLine(lineAddr int) {
+	var promptEcho [160]byte
+	p := shSetStr(int(&promptEcho[0]), "$ ", 160)
+	shAppendCStr(int(&promptEcho[0]), p, lineAddr, 160)
+	pushHistAddr(int(&promptEcho[0]), COL_PROMPT)
+
+	// Split unquoted ';' so multiple commands like "mkdir d; ls" work on one line!
+	var subCmd [120]byte
+	i := 0
+	sLen := 0
+	quote := 0
+	var ch int
+	for {
+		ch = peek1(lineAddr + i)
+		if ch == 0 || (quote == 0 && ch == ';') {
+			subCmd[sLen] = 0
+			executeSingleCommand(int(&subCmd[0]))
+			sLen = 0
+			if ch == 0 {
+				break
+			}
+			i = i + 1
+			continue
+		}
+		if quote == 0 && (ch == '"' || ch == '\'') {
+			quote = ch
+		} else if quote != 0 && ch == quote {
+			quote = 0
+		}
+		if sLen < 118 {
+			subCmd[sLen] = byte(ch)
+			sLen = sLen + 1
+		}
+		i = i + 1
+	}
+}
+
+func handleTouch(tx int, ty int) {
+	var lineCopy [120]byte
+	var r int
+	var c int
+	var i int
+
+	if ty < TOP_H {
+		if tx >= 180 && tx < 205 {
+			histScroll = histScroll + 4
+			drawTranscript()
+		} else if tx >= 205 && tx < 231 {
+			histScroll = histScroll - 4
+			drawTranscript()
+		} else if tx >= 232 && tx < 275 {
+			if editLen > 0 {
+				editLen = 0
+				editCur = 0
+				editBuf[0] = 0
+				drawInputRow()
+			} else if histScroll != 0 {
+				histScroll = 0
+				drawTranscript()
+			}
+		} else if tx >= 276 {
+			kbVisible = 1 - kbVisible
+			drawTopBar()
+			drawTranscript()
+			drawKeyboard()
+		}
+		return
+	}
+
+	r = SCREEN_H
+	c = 22
+	if kbVisible != 0 {
+		r = KB_Y
+		c = 10
+	}
+	if ty < r {
+		i = (ty - TOP_H) / CELL_H
+		if i >= c-1 {
+			c = 0
+			if editCur >= COLS-2 {
+				c = editCur - (COLS - 2) + 1
+			}
+			i = c + ((tx - 4) / CELL_W) - 2
+			if i < 0 {
+				i = 0
+			}
+			if i > editLen {
+				i = editLen
+			}
+			editCur = i
+			drawInputRow()
+		} else {
+			r = histCount - histScroll
+			c = r - (c - 1)
+			if c < 0 {
+				c = 0
+			}
+			i = c + i
+			if i >= c && i < r && i < histCount {
+				r = int(&histBuf[i*HIST_STRIDE])
+				c = 0
+				if peek1(r) == '$' && peek1(r+1) == ' ' {
+					c = 2
+				}
+				editLen = shAppendCStr(int(&editBuf[0]), 0, r+c, EDIT_MAX+1)
+				editCur = editLen
+				drawInputRow()
+			}
+		}
+		return
+	}
+
+	if kbVisible != 0 && ty >= KB_Y {
+		r = (ty - KB_Y) / KEY_H
+		c = (tx - KB_LEFT_X) / KEY_W
+		if r < 0 || r >= KB_ROWS || c < 0 || c >= KB_COLS {
+			return
+		}
+		i = int(kbMap[kbPage*44+r*KB_COLS+c])
+		if i == KEY_MODE {
+			kbPage = 1 - kbPage
+			drawKeyboard()
+			return
+		}
+		if i == KEY_CAPS {
+			kbCaps = 1 - kbCaps
+			drawKeyboard()
+			return
+		}
+		drawOneKey(r, c, 1)
+		os_delay_ms(30)
+		drawOneKey(r, c, 0)
+
+		if i == KEY_BS {
+			if editCur > 0 {
+				for r = editCur - 1; r < editLen-1; r = r + 1 {
+					editBuf[r] = editBuf[r+1]
+				}
+				editLen = editLen - 1
+				editCur = editCur - 1
+				editBuf[editLen] = 0
+				drawInputRow()
+			}
+		} else if i == '\n' {
+			shAppendCStr(int(&lineCopy[0]), 0, int(&editBuf[0]), 120)
+			editLen = 0
+			editCur = 0
+			editBuf[0] = 0
+			submitCommandLine(int(&lineCopy[0]))
+			drawTopBar()
+			drawTranscript()
+			drawKeyboard()
+		} else if editLen < EDIT_MAX {
+			i = keyEffectiveChar(i)
+			for r = editLen; r > editCur; r = r - 1 {
+				editBuf[r] = editBuf[r-1]
+			}
+			editBuf[editCur] = byte(i)
+			editLen = editLen + 1
+			editCur = editCur + 1
+			editBuf[editLen] = 0
+			drawInputRow()
+		}
+	}
+}
+
+func main() {
+	initKeyboardMap()
+	shInitSession("/sd")
+	if fs_ls("/sd", &statTmp[0], 1) < 0 && fs_ls("/flash", &statTmp[0], 1) >= 0 {
+		shInitSession("/flash")
+	}
+
+	editBuf[0] = 0
+	editLen = 0
+	editCur = 0
+
+	pushHistStr("Lakatos Shell (/bin/*.sapp) - type 'help'", COL_INFO)
+
+	drawTopBar()
+	drawTranscript()
+	drawKeyboard()
+
+	for {
+		clicked, tx, ty := os_read_click()
+		if clicked {
+			handleTouch(tx, ty)
+		}
+		os_delay_ms(12)
+	}
+}

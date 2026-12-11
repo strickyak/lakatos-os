@@ -1,0 +1,39 @@
+package main
+
+import "shcomm"
+
+// /bin/mkdir.sapp - Create directory(ies)
+// Usage: mkdir [-p] <dir>...
+
+func main() {
+	var arg [128]byte
+	var resolved [128]byte
+	var targets [64]int
+	argc := shArgc()
+	parents := 0
+	nTargets := 0
+	var i int
+	for i = 1; i < argc; i = i + 1 {
+		shArg(i, int(&arg[0]), 128)
+		if shCstrEqStr(int(&arg[0]), "-p") != 0 {
+			parents = 1
+		} else if nTargets < SH_MAX_ARGS {
+			targets[nTargets] = i
+			nTargets = nTargets + 1
+		}
+	}
+	if nTargets == 0 {
+		shErrLine("usage: mkdir [-p] <dir>...")
+		os_exit(1)
+		return
+	}
+	var pLen int
+	for i = 0; i < nTargets; i = i + 1 {
+		shArg(targets[i], int(&arg[0]), 128)
+		pLen = shResolvePath(int(&arg[0]), int(&resolved[0]))
+		if fs_mkdir(resolved[0:pLen], parents) == 0 {
+			shErr2("mkdir: failed: ", int(&resolved[0]))
+		}
+	}
+	os_exit(shGetInt(SH_STATUS_OFF))
+}

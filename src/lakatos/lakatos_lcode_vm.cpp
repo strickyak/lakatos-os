@@ -246,7 +246,22 @@ enum LCodeSyscall : uint8_t {
   SysGetCornerSize  = 0x56,
   SysSetCornerSize  = 0x57,
   SysGetAppArg      = 0x58,
+  SysRunSubApp      = 0x59,
+  SysCommonSize     = 0x5A,
+  SysCommonRead     = 0x5B,
+  SysCommonWrite    = 0x5C,
 };
+
+static constexpr uint32_t kCommonBufSize = 4096u;
+static uint8_t*           sCommonBuf     = nullptr;
+static int                sLCodeDepth    = 0;
+
+static uint8_t* ensureCommonBuf() {
+  if (!sCommonBuf) {
+    sCommonBuf = (uint8_t*)calloc(1, kCommonBufSize);
+  }
+  return sCommonBuf;
+}
 
 static constexpr uint32_t kNullGuardSize   = 256;
 static constexpr uint32_t kStringPoolBase  = 0x0100;
@@ -1203,8 +1218,7 @@ struct LCodeVM {
         return push((uint32_t)got);
       }
       case SysWsClose:
-        gLakatosLCodeUsesArena = false;
-  lakatosWsClose();
+        lakatosWsClose();
         return true;
       case SysPal4Clear: {
         uint32_t botCol = 0, topCol = 0, topRows = 0, h = 0, w = 0, bufAddr = 0;
@@ -1287,6 +1301,46 @@ struct LCodeVM {
                                       (icnt > 0) ? (mem + primsAddr) : nullptr,
                                       icnt);
         return push((uint32_t)vis);
+      }
+      case SysCommonSize:
+        return push(kCommonBufSize);
+      case SysCommonRead: {
+        uint32_t ln = 0, dstAddr = 0, off = 0;
+        if (!pop(ln) || !pop(dstAddr) || !pop(off)) return false;
+        int32_t iln = (int32_t)ln, ioff = (int32_t)off;
+        if (iln <= 0) return push(0);
+        if (!checkAddr(dstAddr, (uint32_t)iln)) return false;
+        uint8_t* cbuf = ensureCommonBuf();
+        if (!cbuf || ioff < 0 || (uint32_t)ioff >= kCommonBufSize) return push(0);
+        uint32_t n = (uint32_t)iln;
+        if ((uint32_t)ioff + n > kCommonBufSize) n = kCommonBufSize - (uint32_t)ioff;
+        memcpy(mem + dstAddr, cbuf + ioff, n);
+        return push(n);
+      }
+      case SysCommonWrite: {
+        uint32_t ln = 0, srcAddr = 0, off = 0;
+        if (!pop(ln) || !pop(srcAddr) || !pop(off)) return false;
+        int32_t iln = (int32_t)ln, ioff = (int32_t)off;
+        if (iln <= 0) return push(0);
+        if (!checkAddr(srcAddr, (uint32_t)iln)) return false;
+        uint8_t* cbuf = ensureCommonBuf();
+        if (!cbuf || ioff < 0 || (uint32_t)ioff >= kCommonBufSize) return push(0);
+        uint32_t n = (uint32_t)iln;
+        if ((uint32_t)ioff + n > kCommonBufSize) n = kCommonBufSize - (uint32_t)ioff;
+        memcpy(cbuf + ioff, mem + srcAddr, n);
+        return push(n);
+      }
+      case SysRunSubApp: {
+        char argBuf[64];
+        char pathBuf[128];
+        if (!popSliceAsCStr(argBuf, sizeof(argBuf))) return false;
+        if (!popSliceAsCStr(pathBuf, sizeof(pathBuf))) return false;
+        int rc = lakatosRunSubApp(pathBuf, argBuf);
+        if (lakatosShouldExitApp()) {
+          exitCode = 0;
+          running  = 0;
+        }
+        return push((uint32_t)(int32_t)rc);
       }
       default:
         setErr("Unknown syscall");
@@ -1480,8 +1534,19 @@ bool lakatosRunLCodeApp(const LakatosAppHeader& hdr, const uint8_t* payload,
   uint32_t heapBase     = align8(frameBase + frameReserve);
   uint32_t minArena     = heapBase + ((gCursor > 65536u) ? 384u : 512u);
 
+  struct LCodeDepthGuard {
+    bool prevUsesArena;
+    LCodeDepthGuard() : prevUsesArena(gLakatosLCodeUsesArena) { sLCodeDepth++; }
+    ~LCodeDepthGuard() {
+      sLCodeDepth--;
+      gLakatosLCodeUsesArena = prevUsesArena;
+    }
+  } depthGuard;
+
   size_t maxContig = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
-  size_t targetArena = (gCursor <= 16384u) ? 24576u : ((minArena + 255u) & ~255u);
+  size_t defaultFloor = (sLCodeDepth > 1) ? 12288u : 24576u;
+  size_t smallTarget  = (minArena > defaultFloor) ? ((minArena + 255u) & ~255u) : defaultFloor;
+  size_t targetArena  = (gCursor <= 16384u) ? smallTarget : ((minArena + 255u) & ~255u);
   if (targetArena > maxContig) {
     targetArena = maxContig & ~255u;
   }
@@ -1622,9 +1687,10 @@ bool lakatosRunLCodeApp(const LakatosAppHeader& hdr, const uint8_t* payload,
   constexpr size_t kTinflReserved = 11008;
   bool payloadInArena = (payload >= gLakatosAppRamArena) &&
                         (payload + payloadLen <= gLakatosAppRamArena + LAKATOS_APP_DRAM_SIZE);
-  bool codeFromScratch = (gLakatosPngScratch != nullptr) &&
+  bool codeFromScratch = (sLCodeDepth == 1) && !payloadInArena &&
+                         (gLakatosPngScratch != nullptr) &&
                          (gLakatosPngScratchSize >= kTinflReserved + codeSize);
-  gLakatosLCodeUsesArena = false;
+  gLakatosLCodeUsesArena = depthGuard.prevUsesArena;
   if (codeFromScratch) {
     uint8_t* codeDst = gLakatosPngScratch + kTinflReserved;
     memcpy(codeDst, payload + maxMetaEnd, codeSize);
@@ -1682,14 +1748,16 @@ bool lakatosRunLCodeApp(const LakatosAppHeader& hdr, const uint8_t* payload,
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
                 (unsigned)ESP.getFreeHeap());
 
-  lakatosWaitTouchRelease();
+  if (sLCodeDepth == 1) {
+    lakatosWaitTouchRelease();
+  }
   {
     LakatosTftGuard tftGuard;
     tft.setTextDatum(TL_DATUM);
     tft.setTextColor(TFT_WHITE, TFT_BLACK);
   }
 
-  if (!lakatosIsNativeAppRunning()) {
+  if (sLCodeDepth == 1 && !lakatosIsNativeAppRunning()) {
     lakatosBeginAppSession();
   }
 
@@ -2442,15 +2510,20 @@ bool lakatosRunLCodeApp(const LakatosAppHeader& hdr, const uint8_t* payload,
 
   if (outExitCode) *outExitCode = vm->exitCode;
 
-  gLakatosLCodeUsesArena = false;
-  lakatosWsClose();
-  lakatosPrefetchFree();
+  if (sLCodeDepth == 1) {
+    lakatosWsClose();
+    lakatosPrefetchFree();
+  }
   if (vm->codeBuf) free(vm->codeBuf);
   free(vm->mem);
   heap_caps_free(vm);
-  if (lakatosGetJoinNativeTarget()[0] == '\0') {
+  if (sLCodeDepth == 1 && lakatosGetJoinNativeTarget()[0] == '\0') {
     lakatosAudioStop();
     if (!lakatosIsNativeAppRunning()) {
+      if (sCommonBuf) {
+        free(sCommonBuf);
+        sCommonBuf = nullptr;
+      }
       lakatosEndAppSession();
     }
   }

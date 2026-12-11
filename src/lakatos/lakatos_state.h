@@ -170,6 +170,8 @@ bool    lakatosFsStat(const char* path, LakatosFsEntry* outEntry);
 int32_t lakatosFsRead(const char* path, uint32_t offset, void* buf, size_t len);
 bool    lakatosFsWrite(const char* path, const void* buf, size_t len);
 bool    lakatosFsWriteAt(const char* path, uint32_t offset, const void* buf, size_t len);
+bool    lakatosFuseWriteChunk(const char* path, const char* mode, uint32_t offset, const void* buf, size_t len);
+bool    lakatosFuseCloseWrite();
 bool    lakatosNetPutBegin(const char* path);
 bool    lakatosNetPutWrite(const char* path, const char* mode, uint32_t offset, const void* buf, size_t len);
 bool    lakatosNetPutCommit(const char* path);
@@ -226,6 +228,7 @@ bool lakatosRunAppFromFile(const char* vfsPath, int* outExitCode = nullptr,
 bool lakatosRunLCodeApp(const LakatosAppHeader& hdr, const uint8_t* payload,
                         size_t payloadLen, int* outExitCode = nullptr,
                         String* outErrMsg = nullptr);
+int  lakatosRunSubApp(const char* name_or_path, const char* arg);
 uint32_t lakatosCityHash32(const void* buf, size_t len);
 void        lakatosSetAppArg(const char* arg);
 const char* lakatosGetAppArg();

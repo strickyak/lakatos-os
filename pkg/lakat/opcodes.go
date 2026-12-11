@@ -272,6 +272,10 @@ const (
 	SysGetCornerSize  = byte(0x56) // ( -- size)
 	SysSetCornerSize  = byte(0x57) // (size -- )
 	SysGetAppArg      = byte(0x58) // (bufAddr maxLen -- len)
+	SysRunSubApp      = byte(0x59) // (nameOrPathSlice argSlice -- exitCode)
+	SysCommonSize     = byte(0x5A) // ( -- size)
+	SysCommonRead     = byte(0x5B) // (off dstAddr len -- bytesRead)
+	SysCommonWrite    = byte(0x5C) // (off srcAddr len -- bytesWritten)
 )
 
 type ArgType string
@@ -493,6 +497,10 @@ var SyscallByName = map[string]byte{
 	"SYS_GET_CORNER_SIZE":     SysGetCornerSize,
 	"SYS_SET_CORNER_SIZE":     SysSetCornerSize,
 	"SYS_GET_APP_ARG":         SysGetAppArg,
+	"SYS_RUN_SUBAPP":          SysRunSubApp,
+	"SYS_COMMON_SIZE":         SysCommonSize,
+	"SYS_COMMON_READ":         SysCommonRead,
+	"SYS_COMMON_WRITE":        SysCommonWrite,
 	"SYS_READ_TOUCH":         SysReadTouch,
 	"SYS_READ_CLICK":         SysReadClick,
 	"SYS_READ_TOUCH_RAW":     SysReadTouchRaw,

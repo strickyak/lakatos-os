@@ -1,0 +1,302 @@
+package main
+
+import "shcomm"
+
+// /bin/ls.sapp - List directory contents or file info
+// Usage: ls [-l] [-a] [-1] [path...]
+
+const MAX_LS = 64
+
+var entries [5632]byte // 64 * 88
+var order [64]int
+var statBuf [88]byte
+var lineBuf [160]byte
+
+func cmpNames(aAddr int, bAddr int) int {
+	aDir := peek1(aAddr + SH_FS_DIR_OFF)
+	bDir := peek1(bAddr + SH_FS_DIR_OFF)
+	if (aDir != 0) != (bDir != 0) {
+		if aDir != 0 {
+			return -1
+		}
+		return 1
+	}
+	i := 0
+	var ca int
+	var cb int
+	for {
+		ca = peek1(aAddr + i)
+		cb = peek1(bAddr + i)
+		if ca >= 'A' && ca <= 'Z' {
+			ca = ca + 32
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb = cb + 32
+		}
+		if ca != cb {
+			return ca - cb
+		}
+		if ca == 0 {
+			return 0
+		}
+		i = i + 1
+	}
+}
+
+func appendRightInt(dst int, pos int, val int, width int, capLen int) int {
+	var num [16]byte
+	n := shAppendInt(int(&num[0]), 0, val, 16)
+	for width > n {
+		pos = shAppendByte(dst, pos, ' ', capLen)
+		width = width - 1
+	}
+	return shAppendCStr(dst, pos, int(&num[0]), capLen)
+}
+
+func emitEntryLong(nameAddr int, sizeBytes int, isDir int) {
+	p := 0
+	if isDir != 0 {
+		p = shSetStr(int(&lineBuf[0]), "   <DIR>  ", 160)
+		p = shAppendCStr(int(&lineBuf[0]), p, nameAddr, 160)
+		p = shAppendByte(int(&lineBuf[0]), p, '/', 160)
+		shDirLineAddr(int(&lineBuf[0]))
+	} else {
+		p = appendRightInt(int(&lineBuf[0]), 0, sizeBytes, 8, 160)
+		p = shAppendStr(int(&lineBuf[0]), p, "  ", 160)
+		shAppendCStr(int(&lineBuf[0]), p, nameAddr, 160)
+		shOutLineAddr(int(&lineBuf[0]))
+	}
+}
+
+func listTarget(pathAddr int, longFmt int, showAll int, oneCol int, showHdr int) {
+	var pBuf [128]byte
+	var nameTmp [68]byte
+	pLen := shAppendCStr(int(&pBuf[0]), 0, pathAddr, 128)
+
+	if showHdr != 0 {
+		hp := shAppendCStr(int(&lineBuf[0]), 0, int(&pBuf[0]), 160)
+		shAppendByte(int(&lineBuf[0]), hp, ':', 160)
+		shInfoLineAddr(int(&lineBuf[0]))
+	}
+
+	// Virtual root "/" fallback when host/ESP32 VFS mounts live at /flash, /sd, /net
+	if shCstrEqStr(int(&pBuf[0]), "/") != 0 {
+		nRoot := fs_ls("/", &entries[0], MAX_LS)
+		if nRoot <= 0 {
+			var rStep int
+			for rStep = 0; rStep < 3; rStep = rStep + 1 {
+				if rStep == 0 {
+					shSetStr(int(&nameTmp[0]), "flash", 68)
+				} else if rStep == 1 {
+					shSetStr(int(&nameTmp[0]), "sd", 68)
+				} else {
+					shSetStr(int(&nameTmp[0]), "net", 68)
+				}
+				if longFmt != 0 {
+					emitEntryLong(int(&nameTmp[0]), 0, 1)
+				} else {
+					hp := shAppendCStr(int(&lineBuf[0]), 0, int(&nameTmp[0]), 160)
+					shAppendByte(int(&lineBuf[0]), hp, '/', 160)
+					shDirLineAddr(int(&lineBuf[0]))
+				}
+			}
+			return
+		}
+	}
+
+	// Check if path is a single regular file
+	if fs_stat(pBuf[0:pLen], &statBuf[0]) != 0 && statBuf[SH_FS_DIR_OFF] == 0 {
+		shBasename(int(&pBuf[0]), int(&nameTmp[0]), 68)
+		if longFmt != 0 {
+			emitEntryLong(int(&nameTmp[0]), peek4(int(&statBuf[SH_FS_SIZE_OFF])), 0)
+		} else {
+			shOutLineAddr(int(&nameTmp[0]))
+		}
+		return
+	}
+
+	n := fs_ls(pBuf[0:pLen], &entries[0], MAX_LS)
+	if n < 0 {
+		shErr2("ls: cannot access ", int(&pBuf[0]))
+		return
+	}
+
+	cnt := 0
+	var i int
+	var j int
+	var base int
+	for i = 0; i < n; i = i + 1 {
+		base = int(&entries[i*SH_FS_ENT_SZ])
+		if showAll == 0 && peek1(base) == '.' {
+			continue
+		}
+		order[cnt] = i
+		cnt = cnt + 1
+	}
+
+	// Insertion sort: directories first, then case-insensitive alphabetical
+	var key int
+	for i = 1; i < cnt; i = i + 1 {
+		key = order[i]
+		j = i - 1
+		for j >= 0 && cmpNames(int(&entries[order[j]*SH_FS_ENT_SZ]), int(&entries[key*SH_FS_ENT_SZ])) > 0 {
+			order[j+1] = order[j]
+			j = j - 1
+		}
+		order[j+1] = key
+	}
+
+	if longFmt != 0 || oneCol != 0 {
+		for i = 0; i < cnt; i = i + 1 {
+			base = int(&entries[order[i]*SH_FS_ENT_SZ])
+			if longFmt != 0 {
+				emitEntryLong(base, peek4(base+SH_FS_SIZE_OFF), peek1(base+SH_FS_DIR_OFF))
+			} else if peek1(base+SH_FS_DIR_OFF) != 0 {
+				j = shAppendCStr(int(&lineBuf[0]), 0, base, 160)
+				shAppendByte(int(&lineBuf[0]), j, '/', 160)
+				shDirLineAddr(int(&lineBuf[0]))
+			} else {
+				shOutLineAddr(base)
+			}
+		}
+		return
+	}
+
+	// Compact multi-column packing (52 chars/row), emitting directories first in cyan, files in white
+	var pass int
+	var pos int
+	var isD int
+	var w int
+	for pass = 0; pass < 2; pass = pass + 1 {
+		pos = 0
+		lineBuf[0] = 0
+		for i = 0; i < cnt; i = i + 1 {
+			base = int(&entries[order[i]*SH_FS_ENT_SZ])
+			isD = 0
+			if peek1(base+SH_FS_DIR_OFF) != 0 {
+				isD = 1
+			}
+			if (pass == 0 && isD == 0) || (pass == 1 && isD != 0) {
+				continue
+			}
+			w = shCstrLen(base, 63) + isD
+			if pos > 0 && pos+2+w > 52 {
+				if pass == 0 {
+					shDirLineAddr(int(&lineBuf[0]))
+				} else {
+					shOutLineAddr(int(&lineBuf[0]))
+				}
+				pos = 0
+			}
+			if pos > 0 {
+				pos = shAppendStr(int(&lineBuf[0]), pos, "  ", 160)
+			}
+			pos = shAppendCStr(int(&lineBuf[0]), pos, base, 160)
+			if isD != 0 {
+				pos = shAppendByte(int(&lineBuf[0]), pos, '/', 160)
+			}
+		}
+		if pos > 0 {
+			if pass == 0 {
+				shDirLineAddr(int(&lineBuf[0]))
+			} else {
+				shOutLineAddr(int(&lineBuf[0]))
+			}
+		}
+	}
+}
+
+func main() {
+	var arg [128]byte
+	var resolved [128]byte
+	var pathIdx [64]int
+	var dirIdx [64]int
+	argc := shArgc()
+	longFmt := 0
+	showAll := 0
+	oneCol := 0
+	nPaths := 0
+
+	var i int
+	var j int
+	var ch int
+	for i = 1; i < argc; i = i + 1 {
+		shArg(i, int(&arg[0]), 128)
+		if arg[0] == '-' && arg[1] != 0 {
+			j = 1
+			for arg[j] != 0 {
+				ch = int(arg[j])
+				if ch == 'l' {
+					longFmt = 1
+				} else if ch == 'a' {
+					showAll = 1
+				} else if ch == '1' {
+					oneCol = 1
+				}
+				j = j + 1
+			}
+		} else if nPaths < SH_MAX_ARGS {
+			pathIdx[nPaths] = i
+			nPaths = nPaths + 1
+		}
+	}
+
+	if nPaths == 0 {
+		shGetCwd(int(&resolved[0]), 128)
+		listTarget(int(&resolved[0]), longFmt, showAll, oneCol, 0)
+	} else {
+		// Pass 1: regular files & nonexistent targets (packed cleanly without dir headers); collect directories for Pass 2
+		nDirs := 0
+		pos := 0
+		lineBuf[0] = 0
+		var rLen int
+		var w int
+		for i = 0; i < nPaths; i = i + 1 {
+			shArg(pathIdx[i], int(&arg[0]), 128)
+			rLen = shResolvePath(int(&arg[0]), int(&resolved[0]))
+			if shCstrEqStr(int(&resolved[0]), "/") != 0 || shCstrEqStr(int(&resolved[0]), "/sd") != 0 || shCstrEqStr(int(&resolved[0]), "/flash") != 0 || shCstrEqStr(int(&resolved[0]), "/net") != 0 {
+				dirIdx[nDirs] = pathIdx[i]
+				nDirs = nDirs + 1
+			} else if fs_stat(resolved[0:rLen], &statBuf[0]) != 0 {
+				if statBuf[SH_FS_DIR_OFF] != 0 {
+					dirIdx[nDirs] = pathIdx[i]
+					nDirs = nDirs + 1
+				} else if longFmt != 0 {
+					emitEntryLong(int(&arg[0]), peek4(int(&statBuf[SH_FS_SIZE_OFF])), 0)
+				} else if oneCol != 0 {
+					shOutLineAddr(int(&arg[0]))
+				} else {
+					w = shCstrLen(int(&arg[0]), 127)
+					if pos > 0 && pos+2+w > 52 {
+						shOutLineAddr(int(&lineBuf[0]))
+						pos = 0
+					}
+					if pos > 0 {
+						pos = shAppendStr(int(&lineBuf[0]), pos, "  ", 160)
+					}
+					pos = shAppendCStr(int(&lineBuf[0]), pos, int(&arg[0]), 160)
+				}
+			} else {
+				if pos > 0 {
+					shOutLineAddr(int(&lineBuf[0]))
+					pos = 0
+				}
+				shErr2("ls: cannot access ", int(&arg[0]))
+			}
+		}
+		if pos > 0 {
+			shOutLineAddr(int(&lineBuf[0]))
+		}
+
+		hdr := 0
+		if nPaths > 1 {
+			hdr = 1
+		}
+		for i = 0; i < nDirs; i = i + 1 {
+			shArg(dirIdx[i], int(&arg[0]), 128)
+			shResolvePath(int(&arg[0]), int(&resolved[0]))
+			listTarget(int(&resolved[0]), longFmt, showAll, oneCol, hdr)
+		}
+	}
+	os_exit(shGetInt(SH_STATUS_OFF))
+}

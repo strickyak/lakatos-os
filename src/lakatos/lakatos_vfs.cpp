@@ -1122,7 +1122,77 @@ bool lakatosNetPutCommit(const char* path) {
   return ok;
 }
 
+static File     gFuseWriteFile;
+static String   gFuseWritePath;
+static uint32_t gFuseWritePos = 0;
+
+bool lakatosFuseCloseWrite() {
+  if (gFuseWriteFile) {
+    gFuseWriteFile.flush();
+    gFuseWriteFile.close();
+  }
+  gFuseWritePath = "";
+  gFuseWritePos  = 0;
+  return true;
+}
+
+bool lakatosFuseWriteChunk(const char* path, const char* mode, uint32_t offset, const void* buf, size_t len) {
+  gLastVfsErr = "EIO";
+  if (!path || !path[0]) return false;
+  String subPath;
+  VfsBackend b = parseVfsPath(path, subPath);
+  if (b == VFS_SH) {
+    return lakatosNetPutWrite(path, mode, offset, buf, len);
+  }
+  if (b != VFS_LO && b != VFS_SD) {
+    return false;
+  }
+  fs::FS* fsPtr = (b == VFS_LO) ? (fs::FS*)&LittleFS : (fs::FS*)&SD;
+  if (b == VFS_LO && !gLoMounted) return false;
+  if (b == VFS_SD && !ensureSdMounted()) return false;
+
+  bool isTrunc = (mode && strcmp(mode, "W") == 0 && offset == 0);
+  if (isTrunc) {
+    lakatosFuseCloseWrite();
+    gFuseWriteFile = fsPtr->open(subPath.c_str(), "w");
+    if (!gFuseWriteFile) return false;
+    gFuseWritePath = String(path);
+    gFuseWritePos  = 0;
+  } else if (!gFuseWriteFile || gFuseWritePath != path) {
+    lakatosFuseCloseWrite();
+    gFuseWriteFile = fsPtr->open(subPath.c_str(), "r+");
+    if (!gFuseWriteFile) {
+      gFuseWriteFile = fsPtr->open(subPath.c_str(), "w");
+    }
+    if (!gFuseWriteFile) return false;
+    gFuseWritePath = String(path);
+    if (!gFuseWriteFile.seek(offset, SeekSet)) {
+      lakatosFuseCloseWrite();
+      return false;
+    }
+    gFuseWritePos = offset;
+  } else if (offset != gFuseWritePos) {
+    if (!gFuseWriteFile.seek(offset, SeekSet)) {
+      lakatosFuseCloseWrite();
+      return false;
+    }
+    gFuseWritePos = offset;
+  }
+
+  if (len == 0 || !buf) {
+    return true;
+  }
+  size_t w = gFuseWriteFile.write((const uint8_t*)buf, len);
+  if (w != len) {
+    lakatosFuseCloseWrite();
+    return false;
+  }
+  gFuseWritePos += (uint32_t)w;
+  return true;
+}
+
 bool lakatosFsWrite(const char* path, const void* buf, size_t len) {
+  lakatosFuseCloseWrite();
   gLastVfsErr = "EIO";
   String subPath;
   VfsBackend b = parseVfsPath(path, subPath);

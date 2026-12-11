@@ -3826,6 +3826,23 @@ func (c *Compiler) compileCall(name string, line int) (TypeDesc, error) {
 	case "get_app_arg", "os_get_app_arg":
 		c.emitOp("SYSCALL", "SYS_GET_APP_ARG")
 		return ScalarInt, nil
+	case "run_subapp", "os_run_subapp":
+		if len(argTypes) == 1 {
+			c.emitOp("PUSH_0")
+			c.emitOp("PUSH_0")
+			c.emitOp("PUSH_0")
+		}
+		c.emitOp("SYSCALL", "SYS_RUN_SUBAPP")
+		return ScalarInt, nil
+	case "common_size", "os_common_size":
+		c.emitOp("SYSCALL", "SYS_COMMON_SIZE")
+		return ScalarInt, nil
+	case "common_read", "os_common_read":
+		c.emitOp("SYSCALL", "SYS_COMMON_READ")
+		return ScalarInt, nil
+	case "common_write", "os_common_write":
+		c.emitOp("SYSCALL", "SYS_COMMON_WRITE")
+		return ScalarInt, nil
 	case "join_native", "os_join_native", "chain_native", "os_chain_native":
 		if len(argTypes) == 2 {
 			c.emitOp("SYSCALL", "SYS_SET_APP_ARG")

@@ -1813,9 +1813,24 @@ static size_t fuseBase64Decode(const char* in, size_t inLen, uint8_t* out, size_
   return outLen;
 }
 
-static bool     gShellNeedsRefresh = false;
+static bool     gShellNeedsRefresh  = false;
+static bool     gFusePushActive     = false;
+static uint32_t gLastFuseActivityMs = 0;
+
+static void drawFusePushBanner() {
+  LakatosTftGuard guard;
+  tft.fillRect(0, 0, 320, 24, 0x0290);
+  tft.drawFastHLine(0, 23, 320, TFT_CYAN);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(TFT_WHITE, 0x0290);
+  tft.drawString("USB PUSH IN PROGRESS...", 160, 12, 2);
+  tft.setTextDatum(TL_DATUM);
+}
 
 static void handleFuseCommand(const String& line) {
+  gLastFuseActivityMs = millis();
+  gLastHomeActivityMs = gLastFuseActivityMs;
+
   // Format: @FUSE <seq> <op> [args...]
   String rest = line.substring(6);
   rest.trim();
@@ -1830,7 +1845,28 @@ static void handleFuseCommand(const String& line) {
   String args = (sp2 > 0) ? rem.substring(sp2 + 1) : "";
   args.trim();
 
-  if (op == "STAT") {
+  if (op != "WRITE") {
+    lakatosFuseCloseWrite();
+  }
+
+  if (op == "PUSH_BEGIN") {
+    gFusePushActive     = true;
+    gAppExitedByUser    = true;
+    gPleaseExitApp      = true;
+    if (lakatosGetActivityMode() != LAKATOS_MODE_ACTIVE) {
+      lakatosSetActivityMode(LAKATOS_MODE_ACTIVE);
+    }
+    drawFusePushBanner();
+    Serial.printf("@@FUSE %s OK\r\n", seq.c_str());
+    return;
+  } else if (op == "PUSH_END") {
+    lakatosFuseCloseWrite();
+    gFusePushActive     = false;
+    gLastHomeActivityMs = millis();
+    gShellNeedsRefresh  = true;
+    Serial.printf("@@FUSE %s OK\r\n", seq.c_str());
+    return;
+  } else if (op == "STAT") {
     if (args == "/flash" || args == "/sd" || args == "/net") {
       Serial.printf("@@FUSE %s OK 1 4096 0\r\n", seq.c_str());
       return;
@@ -1934,25 +1970,7 @@ static void handleFuseCommand(const String& line) {
     }
     size_t decLen = fuseBase64Decode(b64.c_str(), b64.length(), raw, maxDec);
 
-    if (strncmp(path.c_str(), "/net/", 5) == 0) {
-      bool ok = lakatosNetPutWrite(path.c_str(), mode.c_str(), offset, raw, decLen);
-      free(raw);
-      if (ok) {
-        Serial.printf("@@FUSE %s OK %u\r\n", seq.c_str(), (unsigned)decLen);
-      } else {
-        Serial.printf("@@FUSE %s ERR %s\r\n", seq.c_str(), lakatosFsLastError());
-      }
-      return;
-    }
-
-    bool ok = false;
-    if (mode == "W" && offset == 0) {
-      ok = lakatosFsWrite(path.c_str(), raw, decLen);
-    } else if (decLen == 0) {
-      ok = true;
-    } else {
-      ok = lakatosFsWriteAt(path.c_str(), offset, raw, decLen);
-    }
+    bool ok = lakatosFuseWriteChunk(path.c_str(), mode.c_str(), offset, raw, decLen);
     free(raw);
     if (ok) {
       Serial.printf("@@FUSE %s OK %u\r\n", seq.c_str(), (unsigned)decLen);
@@ -1960,6 +1978,7 @@ static void handleFuseCommand(const String& line) {
       Serial.printf("@@FUSE %s ERR %s\r\n", seq.c_str(), lakatosFsLastError());
     }
   } else if (op == "COMMIT") {
+    lakatosFuseCloseWrite();
     bool ok = true;
     if (strncmp(args.c_str(), "/net/", 5) == 0) {
       ok = lakatosNetPutCommit(args.c_str());
@@ -2324,6 +2343,26 @@ void setup() {
 }
 
 void loop() {
+  handleSerialCommand();
+
+  if (gFusePushActive) {
+    if ((uint32_t)(millis() - gLastFuseActivityMs) < 15000u) {
+      yield();
+      return;
+    }
+    lakatosFuseCloseWrite();
+    gFusePushActive     = false;
+    gLastHomeActivityMs = millis();
+    gShellNeedsRefresh  = true;
+  }
+
+  bool recentFuse = (gLastFuseActivityMs != 0) &&
+                    ((uint32_t)(millis() - gLastFuseActivityMs) < 1500u);
+  if (recentFuse) {
+    delay(1);
+    return;
+  }
+
   updateLakatosConfigBackground();
   lakatosUpdateRgbLed();
   handleSerialCommand();

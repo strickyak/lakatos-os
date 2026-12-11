@@ -1,4 +1,4 @@
 #pragma once
 #include <stdint.h>
 
-#define LAKATOS_KERNEL_VERSION_SEC ((int64_t)1796866960LL)
+#define LAKATOS_KERNEL_VERSION_SEC ((int64_t)1796958105LL)

@@ -1,0 +1,24 @@
+package main
+
+import "shcomm"
+
+// /bin/echo.sapp - Print arguments separated by spaces
+// Usage: echo [args...]
+
+func main() {
+	var arg [128]byte
+	var line [256]byte
+	argc := shArgc()
+	pos := 0
+	var i int
+	for i = 1; i < argc; i = i + 1 {
+		if i > 1 {
+			pos = shAppendByte(int(&line[0]), pos, ' ', 256)
+		}
+		shArg(i, int(&arg[0]), 128)
+		pos = shAppendCStr(int(&line[0]), pos, int(&arg[0]), 256)
+	}
+	line[pos] = 0
+	shOutLineAddr(int(&line[0]))
+	os_exit(0)
+}

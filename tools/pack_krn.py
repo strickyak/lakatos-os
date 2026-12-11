@@ -8,6 +8,8 @@ import struct
 import zlib
 
 LAKATOS_KERNEL_MAGIC = 0x4E524B4C  # "LKRN" in little-endian
+MAX_APP0_BYTES = 0x180000          # 1,572,864 B (partitions_lakatos.csv app0)
+MAX_APP1_BYTES = 0x080000          #   524,288 B (partitions_lakatos.csv app1)
 
 def read_version_sec(ver_h_path: pathlib.Path) -> int:
     text = ver_h_path.read_text(encoding="utf-8")
@@ -26,6 +28,18 @@ def main():
     ver_sec = read_version_sec(ver_h)
     kernel_bytes = kernel_bin.read_bytes()
     updater_bytes = updater_bin.read_bytes() if updater_bin.exists() else b""
+
+    if len(kernel_bytes) > MAX_APP0_BYTES:
+        raise SystemExit(
+            f"ERROR: {kernel_bin} ({len(kernel_bytes)} B) exceeds app0 partition "
+            f"limit ({MAX_APP0_BYTES} B = 0x{MAX_APP0_BYTES:X}) by "
+            f"{len(kernel_bytes) - MAX_APP0_BYTES} B!"
+        )
+    if len(updater_bytes) > MAX_APP1_BYTES:
+        raise SystemExit(
+            f"ERROR: {updater_bin} ({len(updater_bytes)} B) exceeds app1 partition "
+            f"limit ({MAX_APP1_BYTES} B = 0x{MAX_APP1_BYTES:X})!"
+        )
 
     kernel_sha256 = hashlib.sha256(kernel_bytes).digest()
     updater_crc32 = (zlib.crc32(updater_bytes) & 0xFFFFFFFF) if updater_bytes else 0

@@ -1,0 +1,27 @@
+package main
+
+import "shcomm"
+
+// /bin/rmdir.sapp - Remove empty directory(ies)
+// Usage: rmdir <dir>...
+
+func main() {
+	var arg [128]byte
+	var resolved [128]byte
+	argc := shArgc()
+	if argc < 2 {
+		shErrLine("usage: rmdir <dir>...")
+		os_exit(1)
+		return
+	}
+	var i int
+	var pLen int
+	for i = 1; i < argc; i = i + 1 {
+		shArg(i, int(&arg[0]), 128)
+		pLen = shResolvePath(int(&arg[0]), int(&resolved[0]))
+		if fs_rmdir(resolved[0:pLen]) == 0 {
+			shErr2("rmdir: failed: ", int(&resolved[0]))
+		}
+	}
+	os_exit(shGetInt(SH_STATUS_OFF))
+}

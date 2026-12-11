@@ -1261,6 +1261,10 @@ static int api_run_subapp(const char* name_or_path, const char* arg) {
   return ok ? subExitCode : -1;
 }
 
+int lakatosRunSubApp(const char* name_or_path, const char* arg) {
+  return api_run_subapp(name_or_path, arg);
+}
+
 static bool    gAppSlotVerified     = false;
 static uint8_t gVerifiedSlotSha[32] = {0};
 

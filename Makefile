@@ -34,6 +34,7 @@ all:
 push: lakatos
 	$(LAKAT) push build/apps/*.lapp build/apps/native.bin /sd/apps/
 	$(LAKAT) push build/subapps/*.sapp /sd/subapps/
+	$(LAKAT) push build/bin/*.sapp /sd/bin/
 	$(LAKAT) push apps/tersetalk/prelude.tt /sd/tersetalk/
 
 push-to-net: build-lakatos
@@ -41,13 +42,15 @@ push-to-net: build-lakatos
 	$(LAKAT) push build/apps/native.bin /net/apps/
 	$(LAKAT) push build/apps/*.lapp /net/apps/
 	$(LAKAT) push build/subapps/*.sapp /net/subapps/
+	$(LAKAT) push build/bin/*.sapp /net/bin/
 	$(LAKAT) push apps/tersetalk/prelude.tt /net/tersetalk/
 push-scp-to-net: build-lakatos
 	scp build/apps/lakatos.krn root@pizga.net:/home/highway/superhighway/fs/apps/
 	scp build/apps/native.bin  root@pizga.net:/home/highway/superhighway/fs/apps/
 	scp build/apps/*.lapp  root@pizga.net:/home/highway/superhighway/fs/apps/
 	scp build/subapps/*.sapp  root@pizga.net:/home/highway/superhighway/fs/subapps/
-	ssh root@pizga.net 'mkdir -p /home/highway/superhighway/fs/tersetalk'
+	ssh root@pizga.net 'mkdir -p /home/highway/superhighway/fs/bin /home/highway/superhighway/fs/tersetalk'
+	scp build/bin/*.sapp  root@pizga.net:/home/highway/superhighway/fs/bin/
 	scp apps/tersetalk/prelude.tt root@pizga.net:/home/highway/superhighway/fs/tersetalk/
 	ssh root@pizga.net 'chown -R highway /home/highway/superhighway/fs/'
 
@@ -57,7 +60,7 @@ lakat:
 	GOWORK=off go build -o build/cyd-resize ./cmd/cyd-resize
 
 apps: lakat
-	mkdir -p build/apps build/subapps
+	mkdir -p build/apps build/subapps build/bin
 	$(LAKAT) compile -req $(REQ) -title "Conway's Life" -o build/apps/life.lapp apps/life/life.lgolf
 	$(LAKAT) compile -req $(REQ) -title "Gallery Viewer" -o build/apps/gallery.lapp apps/gallery/gallery.lgolf
 	$(LAKAT) compile -req $(REQ) -title "Breakout" -o build/apps/breakout.lapp apps/breakout/breakout.lgolf
@@ -90,6 +93,7 @@ apps: lakat
 	$(LAKAT) compile -req $(REQ) -title "calc" -o build/apps/calc.lapp apps/calc/calc.lgolf
 	$(LAKAT) compile -req $(REQ) -title "graph" -o build/apps/graph.lapp apps/graph/graph.lgolf
 	$(LAKAT) compile -req $(REQ) -title "ambient" -o build/apps/ambient.lapp apps/ambient/ambient.lgolf
+	$(LAKAT) compile -req $(REQ) -title "shell" -o build/apps/shell.lapp apps/shell/shell.lgolf
 	$(LAKAT) compile -req $(REQ) -title "Color Bars" -o build/subapps/colorbars.sapp subapps/colorbars/colorbars.lgolf
 	$(LAKAT) compile -req $(REQ) -title "Green Rain" -o build/subapps/green-rain.sapp subapps/green-rain/green-rain.lgolf
 	$(LAKAT) compile -req $(REQ) -title "Clock" -o build/subapps/clock.sapp subapps/clock/clock.lgolf
@@ -109,13 +113,22 @@ apps: lakat
 	$(LAKAT) compile -req $(REQ) -title "Clear 10" -o build/subapps/clear10.sapp subapps/clear10/clear10.lgolf
 	$(LAKAT) compile -req $(REQ) -title "Clear 11" -o build/subapps/clear11.sapp subapps/clear11/clear11.lgolf
 	$(LAKAT) compile -req $(REQ) -title "Clear 12" -o build/subapps/clear12.sapp subapps/clear12/clear12.lgolf
+	$(LAKAT) compile -req $(REQ) -title "ls" -o build/bin/ls.sapp shbin/ls/ls.lgolf
+	$(LAKAT) compile -req $(REQ) -title "cp" -o build/bin/cp.sapp shbin/cp/cp.lgolf
+	$(LAKAT) compile -req $(REQ) -title "mv" -o build/bin/mv.sapp shbin/mv/mv.lgolf
+	$(LAKAT) compile -req $(REQ) -title "rm" -o build/bin/rm.sapp shbin/rm/rm.lgolf
+	$(LAKAT) compile -req $(REQ) -title "cat" -o build/bin/cat.sapp shbin/cat/cat.lgolf
+	$(LAKAT) compile -req $(REQ) -title "mkdir" -o build/bin/mkdir.sapp shbin/mkdir/mkdir.lgolf
+	$(LAKAT) compile -req $(REQ) -title "rmdir" -o build/bin/rmdir.sapp shbin/rmdir/rmdir.lgolf
+	$(LAKAT) compile -req $(REQ) -title "echo" -o build/bin/echo.sapp shbin/echo/echo.lgolf
 	$(PYTHON) tools/build_lapp.py --req $(REQ) --tersetalk $(USE_TERSETALK)
 
 lakatos: apps
 	$(PYTHON) tools/gen_version.py
 	$(PIO) run -e updater
-	$(PIO) run -e lakatos -t upload
+	$(PIO) run -e lakatos
 	$(PYTHON) tools/pack_krn.py
+	$(PIO) run -e lakatos -t upload
 	$(LAKAT) push build/apps/tersetalk.lapp build/apps/native.bin /sd/apps/
 	$(LAKAT) push apps/tersetalk/prelude.tt /sd/tersetalk/
 

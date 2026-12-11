@@ -78,8 +78,23 @@ func (b *TetherBridge) WriteLine(line string) error {
 	if b.activePort == nil {
 		return fmt.Errorf("serial port not connected")
 	}
-	_, err := b.activePort.Write([]byte(clean))
-	return err
+	raw := []byte(clean)
+	// Pace writes > 256 bytes so USB-UART (CH340/CP2102) + ESP32 128-byte UART0
+	// hardware FIFO without RTS/CTS never overruns at 921600 baud.
+	const sliceSz = 256
+	for off := 0; off < len(raw); off += sliceSz {
+		end := off + sliceSz
+		if end > len(raw) {
+			end = len(raw)
+		}
+		if _, err := b.activePort.Write(raw[off:end]); err != nil {
+			return err
+		}
+		if end < len(raw) {
+			time.Sleep(600 * time.Microsecond)
+		}
+	}
+	return nil
 }
 
 func (b *TetherBridge) handleFuseLine(line string) {
@@ -187,8 +202,43 @@ func (b *TetherBridge) callFuse(cmd string, timeout time.Duration) (fuseRpcReply
 	}
 }
 
+func (b *TetherBridge) callFuseRetry(cmd string, timeout time.Duration, attempts int) (fuseRpcReply, error) {
+	if attempts < 1 {
+		attempts = 1
+	}
+	var lastRep fuseRpcReply
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		if i > 0 {
+			_ = b.WriteLine("")
+			time.Sleep(80 * time.Millisecond)
+		}
+		rep, err := b.callFuse(cmd, timeout)
+		if err == nil {
+			return rep, nil
+		}
+		lastRep = rep
+		lastErr = err
+		if !strings.Contains(err.Error(), "fuse serial timeout") {
+			return rep, err
+		}
+	}
+	return lastRep, lastErr
+}
+
+func (b *TetherBridge) FusePushBegin() {
+	// Best-effort: exits any running app (Ctrl-C) and inhibits CYD background
+	// UI/Wi-Fi/ambient tasks during push. Older kernels return ENOSYS, which is fine.
+	_ = b.WriteLine("\x03")
+	_, _ = b.callFuse("PUSH_BEGIN", 1500*time.Millisecond)
+}
+
+func (b *TetherBridge) FusePushEnd() {
+	_, _ = b.callFuse("PUSH_END", 2500*time.Millisecond)
+}
+
 func (b *TetherBridge) FuseStat(vfsPath string) (FuseRemoteEntry, error) {
-	rep, err := b.callFuse("STAT "+vfsPath, 6*time.Second)
+	rep, err := b.callFuseRetry("STAT "+vfsPath, 4*time.Second, 3)
 	if err != nil {
 		return FuseRemoteEntry{}, err
 	}
@@ -245,12 +295,12 @@ func (b *TetherBridge) FuseWriteChunk(vfsPath, mode string, offset uint32, data 
 		b64 = base64.StdEncoding.EncodeToString(data)
 	}
 	cmd := fmt.Sprintf("WRITE %s %s %d %s", vfsPath, mode, offset, b64)
-	_, err := b.callFuse(cmd, 8*time.Second)
+	_, err := b.callFuseRetry(cmd, 5*time.Second, 4)
 	return err
 }
 
 func (b *TetherBridge) FuseCommit(vfsPath string) error {
-	_, err := b.callFuse("COMMIT "+vfsPath, 10*time.Second)
+	_, err := b.callFuseRetry("COMMIT "+vfsPath, 6*time.Second, 3)
 	return err
 }
 
@@ -260,7 +310,7 @@ func (b *TetherBridge) FuseRm(vfsPath string) error {
 }
 
 func (b *TetherBridge) FuseMkdir(vfsPath string) error {
-	_, err := b.callFuse("MKDIR "+vfsPath, 6*time.Second)
+	_, err := b.callFuseRetry("MKDIR "+vfsPath, 4*time.Second, 3)
 	return err
 }
 
@@ -753,7 +803,7 @@ func (b *TetherBridge) PushBytes(srcBaseName string, data []byte, vfsDest string
 		}
 	}
 
-	const maxChunk = 1024
+	const maxChunk = 512
 	if len(data) == 0 {
 		if err := b.FuseWriteChunk(targetPath, "W", 0, nil); err != nil {
 			return targetPath, err
@@ -917,14 +967,19 @@ func cmdPush(args []string) {
 	bridge.SetPort(port)
 	go bridge.ReadPortLoop(port, nil)
 
+	_ = bridge.WriteLine("\x03")
 	if err := bridge.WaitUntilReady(vfsDest, 15*time.Second); err != nil {
 		fmt.Fprintf(os.Stderr, "lakat push: %v\n", err)
 		os.Exit(1)
 	}
 
+	bridge.FusePushBegin()
+	defer bridge.FusePushEnd()
+
 	for _, it := range items {
 		targetPath, err := bridge.PushBytes(it.srcBase, it.data, vfsDest)
 		if err != nil {
+			bridge.FusePushEnd()
 			fmt.Fprintf(os.Stderr, "lakat push %s -> %s failed: %v\n", it.srcPath, targetPath, err)
 			os.Exit(1)
 		}
@@ -932,6 +987,7 @@ func cmdPush(args []string) {
 			fmt.Printf("Pushed %s (%d bytes) -> %s\n", it.srcPath, len(it.data), targetPath)
 		}
 	}
+	bridge.FusePushEnd()
 	os.Exit(0)
 }
 

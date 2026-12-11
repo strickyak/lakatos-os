@@ -1,0 +1,433 @@
+package shcomm
+
+// ============================================================================
+// Shared 4 KB Common Buffer IPC & VFS Path Library for Lakatos Shell & /bin/*.sapp
+//
+// Common Buffer Layout (4096 bytes):
+//   [0..3]      int32       magic        (0x53484332 = "SHC2")
+//   [4..7]      int32       argc         (0..SH_MAX_ARGS = 64)
+//   [8..11]     int32       outLen       (0..SH_OUT_CAP = 2560)
+//   [12..15]    int32       status       (0 = OK, non-zero = error code)
+//   [16..19]    int32       argPoolUsed  (0..SH_ARGPOOL_CAP = 1260)
+//   [20..147]   [128]byte   cwd          (NUL-terminated canonical VFS path)
+//   [148..275]  [64]uint16  argOff       (byte offset in argPool for argv[i])
+//   [276..1535] [1260]byte  argPool      (packed NUL-terminated argv strings)
+//   [1536..4095][2560]byte  outBuf       ('\n'-delimited lines; optional tag:
+//                                         0x01=err/red, 0x02=dir/cyan, 0x03=info/green)
+// ============================================================================
+
+const (
+	SH_MAGIC            = 0x53484332
+	SH_MAGIC_OFF        = 0
+	SH_ARGC_OFF         = 4
+	SH_OUTLEN_OFF       = 8
+	SH_STATUS_OFF       = 12
+	SH_ARGPOOL_USED_OFF = 16
+	SH_CWD_OFF          = 20
+	SH_CWD_CAP          = 128
+	SH_ARGOFF_OFF       = 148
+	SH_MAX_ARGS         = 64
+	SH_ARGPOOL_OFF      = 276
+	SH_ARGPOOL_CAP      = 1260
+	SH_MAX_ARG_LEN      = 126
+	SH_OUT_OFF          = 1536
+	SH_OUT_CAP          = 2560
+
+	SH_TAG_ERR  = 1
+	SH_TAG_DIR  = 2
+	SH_TAG_INFO = 3
+
+	SH_FS_ENT_SZ   = 88
+	SH_FS_SIZE_OFF = 64
+	SH_FS_DIR_OFF  = 80
+)
+
+func shCstrLen(addr int, maxLen int) int {
+	n := 0
+	for n < maxLen && peek1(addr+n) != 0 {
+		n = n + 1
+	}
+	return n
+}
+
+func shCstrEq(a int, b int) int {
+	i := 0
+	for {
+		ca := peek1(a + i)
+		cb := peek1(b + i)
+		if ca != cb {
+			return 0
+		}
+		if ca == 0 {
+			return 1
+		}
+		i = i + 1
+	}
+}
+
+func shCstrCmp(a int, b int) int {
+	i := 0
+	for {
+		ca := peek1(a + i)
+		cb := peek1(b + i)
+		if ca != cb {
+			return ca - cb
+		}
+		if ca == 0 {
+			return 0
+		}
+		i = i + 1
+	}
+}
+
+func shCstrEqStr(addr int, s string) int {
+	n := len(s)
+	var i int
+	for i = 0; i < n; i = i + 1 {
+		if peek1(addr+i) != int(s[i]) {
+			return 0
+		}
+	}
+	if peek1(addr+n) != 0 {
+		return 0
+	}
+	return 1
+}
+
+func shSetStr(dst int, s string, capLen int) int {
+	n := len(s)
+	if n > capLen-1 {
+		n = capLen - 1
+	}
+	var i int
+	for i = 0; i < n; i = i + 1 {
+		poke1(dst+i, int(s[i]))
+	}
+	poke1(dst+n, 0)
+	return n
+}
+
+func shAppendByte(dst int, pos int, ch int, capLen int) int {
+	if pos < capLen-1 {
+		poke1(dst+pos, ch)
+		pos = pos + 1
+		poke1(dst+pos, 0)
+	}
+	return pos
+}
+
+func shAppendStr(dst int, pos int, s string, capLen int) int {
+	n := len(s)
+	var i int
+	for i = 0; i < n && pos < capLen-1; i = i + 1 {
+		poke1(dst+pos, int(s[i]))
+		pos = pos + 1
+	}
+	poke1(dst+pos, 0)
+	return pos
+}
+
+func shAppendCStr(dst int, pos int, src int, capLen int) int {
+	i := 0
+	for pos < capLen-1 {
+		ch := peek1(src + i)
+		if ch == 0 {
+			break
+		}
+		poke1(dst+pos, ch)
+		pos = pos + 1
+		i = i + 1
+	}
+	poke1(dst+pos, 0)
+	return pos
+}
+
+func shAppendInt(dst int, pos int, v int, capLen int) int {
+	var tmp [16]byte
+	if v == 0 {
+		return shAppendByte(dst, pos, '0', capLen)
+	}
+	var u uint
+	if v < 0 {
+		pos = shAppendByte(dst, pos, '-', capLen)
+		u = uint(-(v + 1)) + 1
+	} else {
+		u = uint(v)
+	}
+	n := 0
+	for u > 0 {
+		tmp[n] = byte(uint('0') + (u % 10))
+		u = u / 10
+		n = n + 1
+	}
+	for n > 0 {
+		n = n - 1
+		pos = shAppendByte(dst, pos, int(tmp[n]), capLen)
+	}
+	return pos
+}
+
+func shGetInt(off int) int {
+	var v int = 0
+	os_common_read(off, int(&v), 4)
+	return v
+}
+
+func shSetInt(off int, v int) {
+	val := v
+	os_common_write(off, int(&val), 4)
+}
+
+func shInitSession(defaultCwd string) {
+	var cwdBuf [128]byte
+	shSetInt(SH_MAGIC_OFF, SH_MAGIC)
+	shSetInt(SH_ARGC_OFF, 0)
+	shSetInt(SH_OUTLEN_OFF, 0)
+	shSetInt(SH_STATUS_OFF, 0)
+	shSetInt(SH_ARGPOOL_USED_OFF, 0)
+	shSetStr(int(&cwdBuf[0]), defaultCwd, SH_CWD_CAP)
+	os_common_write(SH_CWD_OFF, int(&cwdBuf[0]), SH_CWD_CAP)
+}
+
+func shEnsureSession() {
+	if shGetInt(SH_MAGIC_OFF) != SH_MAGIC {
+		shInitSession("/sd")
+	}
+}
+
+func shResetCall() {
+	shEnsureSession()
+	shSetInt(SH_ARGC_OFF, 0)
+	shSetInt(SH_OUTLEN_OFF, 0)
+	shSetInt(SH_STATUS_OFF, 0)
+	shSetInt(SH_ARGPOOL_USED_OFF, 0)
+}
+
+func shGetCwd(dst int, capLen int) int {
+	var tmp [128]byte
+	shEnsureSession()
+	os_common_read(SH_CWD_OFF, int(&tmp[0]), SH_CWD_CAP)
+	tmp[127] = 0
+	if tmp[0] != '/' {
+		shSetStr(int(&tmp[0]), "/sd", SH_CWD_CAP)
+	}
+	return shAppendCStr(dst, 0, int(&tmp[0]), capLen)
+}
+
+func shSetCwd(srcAddr int) {
+	var tmp [128]byte
+	shEnsureSession()
+	shAppendCStr(int(&tmp[0]), 0, srcAddr, SH_CWD_CAP)
+	os_common_write(SH_CWD_OFF, int(&tmp[0]), SH_CWD_CAP)
+}
+
+func shArgc() int {
+	if shGetInt(SH_MAGIC_OFF) != SH_MAGIC {
+		return 0
+	}
+	n := shGetInt(SH_ARGC_OFF)
+	if n < 0 {
+		return 0
+	}
+	if n > SH_MAX_ARGS {
+		return SH_MAX_ARGS
+	}
+	return n
+}
+
+// Appends NUL-terminated srcAddr to the packed Common Buffer argv pool.
+// Returns 1 on success, or 0 if argc >= SH_MAX_ARGS or argPool lacks space.
+func shPushArg(srcAddr int) int {
+	var offBytes [2]byte
+	var nulByte byte = 0
+	shEnsureSession()
+	argc := shGetInt(SH_ARGC_OFF)
+	used := shGetInt(SH_ARGPOOL_USED_OFF)
+	n := shCstrLen(srcAddr, SH_MAX_ARG_LEN+2)
+	if argc < 0 || argc >= SH_MAX_ARGS || n > SH_MAX_ARG_LEN || used < 0 || used+n+1 > SH_ARGPOOL_CAP {
+		return 0
+	}
+	offBytes[0] = byte(used & 0xFF)
+	offBytes[1] = byte((used >> 8) & 0xFF)
+	os_common_write(SH_ARGOFF_OFF+argc*2, int(&offBytes[0]), 2)
+	if n > 0 {
+		os_common_write(SH_ARGPOOL_OFF+used, srcAddr, n)
+	}
+	os_common_write(SH_ARGPOOL_OFF+used+n, int(&nulByte), 1)
+	shSetInt(SH_ARGPOOL_USED_OFF, used+n+1)
+	shSetInt(SH_ARGC_OFF, argc+1)
+	return 1
+}
+
+func shArg(idx int, dstAddr int, capLen int) int {
+	var offBytes [2]byte
+	var slot [128]byte
+	poke1(dstAddr, 0)
+	if idx < 0 || idx >= shArgc() {
+		return 0
+	}
+	os_common_read(SH_ARGOFF_OFF+idx*2, int(&offBytes[0]), 2)
+	off := int(offBytes[0]) | (int(offBytes[1]) << 8)
+	used := shGetInt(SH_ARGPOOL_USED_OFF)
+	if off < 0 || off >= used || off >= SH_ARGPOOL_CAP {
+		return 0
+	}
+	rem := used - off
+	if rem > 127 {
+		rem = 127
+	}
+	os_common_read(SH_ARGPOOL_OFF+off, int(&slot[0]), rem)
+	slot[rem] = 0
+	return shAppendCStr(dstAddr, 0, int(&slot[0]), capLen)
+}
+
+func shOutRaw(srcAddr int, n int) {
+	if n <= 0 {
+		return
+	}
+	cur := shGetInt(SH_OUTLEN_OFF)
+	if cur < 0 {
+		cur = 0
+	}
+	if cur >= SH_OUT_CAP {
+		return
+	}
+	if cur+n > SH_OUT_CAP {
+		n = SH_OUT_CAP - cur
+	}
+	os_common_write(SH_OUT_OFF+cur, srcAddr, n)
+	shSetInt(SH_OUTLEN_OFF, cur+n)
+}
+
+func shEmitTaggedAddr(tag int, addr int) {
+	var b byte
+	var nl byte = '\n'
+	if tag > 0 {
+		b = byte(tag)
+		shOutRaw(int(&b), 1)
+	}
+	n := shCstrLen(addr, 256)
+	if n > 0 {
+		shOutRaw(addr, n)
+	}
+	shOutRaw(int(&nl), 1)
+}
+
+func shOutLineAddr(addr int) {
+	shEmitTaggedAddr(0, addr)
+}
+
+func shDirLineAddr(addr int) {
+	shEmitTaggedAddr(SH_TAG_DIR, addr)
+}
+
+func shInfoLineAddr(addr int) {
+	shEmitTaggedAddr(SH_TAG_INFO, addr)
+}
+
+func shErrLineAddr(addr int) {
+	shSetInt(SH_STATUS_OFF, 1)
+	shEmitTaggedAddr(SH_TAG_ERR, addr)
+}
+
+func shOutLine(s string) {
+	var buf [128]byte
+	shSetStr(int(&buf[0]), s, 128)
+	shOutLineAddr(int(&buf[0]))
+}
+
+func shInfoLine(s string) {
+	var buf [128]byte
+	shSetStr(int(&buf[0]), s, 128)
+	shInfoLineAddr(int(&buf[0]))
+}
+
+func shErrLine(s string) {
+	var buf [128]byte
+	shSetStr(int(&buf[0]), s, 128)
+	shErrLineAddr(int(&buf[0]))
+}
+
+func shErr2(prefix string, detailAddr int) {
+	var buf [128]byte
+	p := shSetStr(int(&buf[0]), prefix, 128)
+	shAppendCStr(int(&buf[0]), p, detailAddr, 128)
+	shErrLineAddr(int(&buf[0]))
+}
+
+// Canonicalizes argAddr relative to current cwd into outAddr (capacity 128), returning length.
+func shResolvePath(argAddr int, outAddr int) int {
+	var raw [256]byte
+	var pos int = 0
+	if peek1(argAddr) == '/' {
+		pos = shAppendCStr(int(&raw[0]), 0, argAddr, 256)
+	} else {
+		pos = shGetCwd(int(&raw[0]), 128)
+		if peek1(argAddr) != 0 {
+			if pos > 1 {
+				pos = shAppendByte(int(&raw[0]), pos, '/', 256)
+			}
+			pos = shAppendCStr(int(&raw[0]), pos, argAddr, 256)
+		}
+	}
+
+	poke1(outAddr, '/')
+	poke1(outAddr+1, 0)
+	outLen := 1
+	i := 0
+	var segStart int
+	var segLen int
+	for i < pos {
+		for i < pos && raw[i] == '/' {
+			i = i + 1
+		}
+		if i >= pos {
+			break
+		}
+		segStart = i
+		for i < pos && raw[i] != '/' {
+			i = i + 1
+		}
+		segLen = i - segStart
+		if segLen == 1 && raw[segStart] == '.' {
+			// '.' -> no-op
+		} else if segLen == 2 && raw[segStart] == '.' && raw[segStart+1] == '.' {
+			if outLen > 1 {
+				outLen = outLen - 1
+				for outLen > 1 && peek1(outAddr+outLen-1) != '/' {
+					outLen = outLen - 1
+				}
+				if outLen > 1 {
+					outLen = outLen - 1
+				}
+				poke1(outAddr+outLen, 0)
+			}
+		} else {
+			if outLen > 1 && outLen < 126 {
+				poke1(outAddr+outLen, '/')
+				outLen = outLen + 1
+			}
+			for segLen > 0 && outLen < 126 {
+				poke1(outAddr+outLen, int(raw[segStart]))
+				outLen = outLen + 1
+				segStart = segStart + 1
+				segLen = segLen - 1
+			}
+			poke1(outAddr+outLen, 0)
+		}
+	}
+	return outLen
+}
+
+// Extracts basename of canonical pathAddr into dstAddr (capLen), returning length.
+func shBasename(pathAddr int, dstAddr int, capLen int) int {
+	n := shCstrLen(pathAddr, 128)
+	lastSlash := -1
+	var i int
+	for i = 0; i < n; i = i + 1 {
+		if peek1(pathAddr+i) == '/' {
+			lastSlash = i
+		}
+	}
+	return shAppendCStr(dstAddr, 0, pathAddr+lastSlash+1, capLen)
+}

@@ -1,0 +1,147 @@
+package main
+
+import "shcomm"
+
+// /bin/mv.sapp - Move or rename file(s) across Lakatos VFS (/sd, /flash, /net)
+// Usage: mv <src>... <dst>
+
+const CHUNK_SZ = 2048
+
+var ioBuf [2048]byte
+var srcStat [88]byte
+var dstStat [88]byte
+
+func isDirTarget(pathAddr int, pathLen int) int {
+	if shCstrEqStr(pathAddr, "/") != 0 || shCstrEqStr(pathAddr, "/sd") != 0 || shCstrEqStr(pathAddr, "/flash") != 0 || shCstrEqStr(pathAddr, "/net") != 0 {
+		return 1
+	}
+	var pBuf [128]byte
+	memcpy(int(&pBuf[0]), pathAddr, pathLen)
+	pBuf[pathLen] = 0
+	if fs_stat(pBuf[0:pathLen], &dstStat[0]) != 0 && dstStat[SH_FS_DIR_OFF] != 0 {
+		return 1
+	}
+	return 0
+}
+
+func moveOneFile(srcAddr int, dstBaseAddr int, dstIsDir int) int {
+	var srcBuf [128]byte
+	var dstBuf [128]byte
+	var baseName [68]byte
+
+	sLen := shAppendCStr(int(&srcBuf[0]), 0, srcAddr, 128)
+	if fs_stat(srcBuf[0:sLen], &srcStat[0]) == 0 {
+		shErr2("mv: cannot stat ", int(&srcBuf[0]))
+		return 0
+	}
+	if srcStat[SH_FS_DIR_OFF] != 0 {
+		shErr2("mv: directory move unsupported: ", int(&srcBuf[0]))
+		return 0
+	}
+
+	dLen := shAppendCStr(int(&dstBuf[0]), 0, dstBaseAddr, 128)
+	if dstIsDir != 0 {
+		shBasename(int(&srcBuf[0]), int(&baseName[0]), 68)
+		if dLen > 1 {
+			dLen = shAppendByte(int(&dstBuf[0]), dLen, '/', 128)
+		}
+		dLen = shAppendCStr(int(&dstBuf[0]), dLen, int(&baseName[0]), 128)
+	}
+
+	if shCstrEq(int(&srcBuf[0]), int(&dstBuf[0])) != 0 {
+		return 1
+	}
+
+	totalSize := peek4(int(&srcStat[SH_FS_SIZE_OFF]))
+	off := 0
+	var got int
+	var ok int
+	if totalSize == 0 {
+		if fs_write(dstBuf[0:dLen], &ioBuf[0], 0) == 0 {
+			shErr2("mv: write failed: ", int(&dstBuf[0]))
+			return 0
+		}
+	} else {
+		for {
+			got = fs_read(srcBuf[0:sLen], off, &ioBuf[0], CHUNK_SZ)
+			if got < 0 {
+				shErr2("mv: read failed: ", int(&srcBuf[0]))
+				return 0
+			}
+			if got == 0 {
+				if off == 0 {
+					if fs_write(dstBuf[0:dLen], &ioBuf[0], 0) == 0 {
+						shErr2("mv: write failed: ", int(&dstBuf[0]))
+						return 0
+					}
+				}
+				break
+			}
+			if off == 0 {
+				ok = fs_write(dstBuf[0:dLen], &ioBuf[0], got)
+			} else {
+				ok = fs_write_at(dstBuf[0:dLen], off, &ioBuf[0], got)
+			}
+			if ok == 0 {
+				shErr2("mv: write failed: ", int(&dstBuf[0]))
+				return 0
+			}
+			off = off + got
+			if got < CHUNK_SZ {
+				break
+			}
+		}
+	}
+
+	// Verify destination exists with matching size before removing source
+	if fs_stat(dstBuf[0:dLen], &dstStat[0]) == 0 || peek4(int(&dstStat[SH_FS_SIZE_OFF])) != off {
+		shErr2("mv: verify failed: ", int(&dstBuf[0]))
+		return 0
+	}
+	if fs_rm(srcBuf[0:sLen]) == 0 {
+		shErr2("mv: copied, but failed to unlink ", int(&srcBuf[0]))
+		return 0
+	}
+	return 1
+}
+
+func main() {
+	var rawArg [128]byte
+	var srcPath [128]byte
+	var dstPath [128]byte
+	var fileIdx [64]int
+	argc := shArgc()
+	nFiles := 0
+	var i int
+	for i = 1; i < argc; i = i + 1 {
+		shArg(i, int(&rawArg[0]), 128)
+		if rawArg[0] == '-' && rawArg[1] != 0 {
+			continue
+		}
+		if nFiles < SH_MAX_ARGS {
+			fileIdx[nFiles] = i
+			nFiles = nFiles + 1
+		}
+	}
+	if nFiles < 2 {
+		shErrLine("usage: mv <src>... <dst>")
+		os_exit(1)
+		return
+	}
+
+	shArg(fileIdx[nFiles-1], int(&rawArg[0]), 128)
+	dLen := shResolvePath(int(&rawArg[0]), int(&dstPath[0]))
+	dstDir := isDirTarget(int(&dstPath[0]), dLen)
+	if nFiles > 2 && dstDir == 0 {
+		shErr2("mv: target is not a directory: ", int(&dstPath[0]))
+		os_exit(1)
+		return
+	}
+
+	for i = 0; i < nFiles-1; i = i + 1 {
+		shArg(fileIdx[i], int(&rawArg[0]), 128)
+		shResolvePath(int(&rawArg[0]), int(&srcPath[0]))
+		moveOneFile(int(&srcPath[0]), int(&dstPath[0]), dstDir)
+	}
+	os_exit(shGetInt(SH_STATUS_OFF))
+}

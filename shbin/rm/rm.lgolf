@@ -1,0 +1,117 @@
+package main
+
+import "shcomm"
+
+// /bin/rm.sapp - Remove file(s) or directory trees
+// Usage: rm [-r] [-f] <path>...
+
+var statBuf [88]byte
+
+func removeTree(pathAddr int, rec int, force int, depth int) {
+	var pBuf [128]byte
+	var childPath [128]byte
+	var entBuf [1408]byte // 16 * 88
+	pLen := shAppendCStr(int(&pBuf[0]), 0, pathAddr, 128)
+
+	if shCstrEqStr(int(&pBuf[0]), "/") != 0 || shCstrEqStr(int(&pBuf[0]), "/sd") != 0 || shCstrEqStr(int(&pBuf[0]), "/flash") != 0 || shCstrEqStr(int(&pBuf[0]), "/net") != 0 {
+		shErr2("rm: refusing to remove mount root ", int(&pBuf[0]))
+		return
+	}
+
+	if fs_stat(pBuf[0:pLen], &statBuf[0]) == 0 {
+		if force == 0 {
+			shErr2("rm: no such file: ", int(&pBuf[0]))
+		}
+		return
+	}
+
+	if statBuf[SH_FS_DIR_OFF] == 0 {
+		if fs_rm(pBuf[0:pLen]) == 0 && force == 0 {
+			shErr2("rm: failed to remove ", int(&pBuf[0]))
+		}
+		return
+	}
+
+	if rec == 0 {
+		shErr2("rm: is a directory (use -r): ", int(&pBuf[0]))
+		return
+	}
+	if depth > 4 {
+		shErr2("rm: directory too deep: ", int(&pBuf[0]))
+		return
+	}
+
+	var n int
+	var i int
+	var base int
+	var cLen int
+	for {
+		n = fs_ls(pBuf[0:pLen], &entBuf[0], 16)
+		if n <= 0 {
+			break
+		}
+		for i = 0; i < n; i = i + 1 {
+			base = int(&entBuf[i*SH_FS_ENT_SZ])
+			cLen = shAppendCStr(int(&childPath[0]), 0, int(&pBuf[0]), 128)
+			if cLen > 1 {
+				cLen = shAppendByte(int(&childPath[0]), cLen, '/', 128)
+			}
+			shAppendCStr(int(&childPath[0]), cLen, base, 128)
+			removeTree(int(&childPath[0]), 1, force, depth+1)
+		}
+		if n < 16 {
+			break
+		}
+	}
+
+	if fs_rmdir(pBuf[0:pLen]) == 0 && force == 0 {
+		shErr2("rm: failed to rmdir ", int(&pBuf[0]))
+	}
+}
+
+func main() {
+	var arg [128]byte
+	var resolved [128]byte
+	var targets [64]int
+	argc := shArgc()
+	rec := 0
+	force := 0
+	nTargets := 0
+
+	var i int
+	var j int
+	var ch int
+	for i = 1; i < argc; i = i + 1 {
+		shArg(i, int(&arg[0]), 128)
+		if arg[0] == '-' && arg[1] != 0 {
+			j = 1
+			for arg[j] != 0 {
+				ch = int(arg[j])
+				if ch == 'r' || ch == 'R' {
+					rec = 1
+				} else if ch == 'f' {
+					force = 1
+				}
+				j = j + 1
+			}
+		} else if nTargets < SH_MAX_ARGS {
+			targets[nTargets] = i
+			nTargets = nTargets + 1
+		}
+	}
+
+	if nTargets == 0 {
+		if force == 0 {
+			shErrLine("usage: rm [-rf] <path>...")
+		}
+		os_exit(shGetInt(SH_STATUS_OFF))
+		return
+	}
+
+	for i = 0; i < nTargets; i = i + 1 {
+		shArg(targets[i], int(&arg[0]), 128)
+		shResolvePath(int(&arg[0]), int(&resolved[0]))
+		removeTree(int(&resolved[0]), rec, force, 0)
+	}
+	os_exit(shGetInt(SH_STATUS_OFF))
+}
