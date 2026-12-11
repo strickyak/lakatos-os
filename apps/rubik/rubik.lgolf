@@ -1,41 +1,96 @@
-// Rubik's Cube (Solved to Scrambled) Demo for Lakatos OS (320x240 Landscape)
-// Autonomous 45-second demo: starts from a solved 3x3x3 Rubik's Cube and
-// applies quarter-turn face rotations (U, D, F, B, L, R and primes), showing
-// both a large 3D isometric projection and a 6-face unfolded net.
+// Rubik's Cube Interactive 3x3x3 & Autonomous Demo for Lakatos OS (320x240)
+// - Interactive mode (default):
+//     * Small slide (>= 8 px) on any 3D sticker pushes that exact slice
+//       (U, D, F, B, L, R, or middle slices M, E, S) 90 degrees along the slide.
+//     * Stationary tap "pushes" inward from the touched edge/corner (on corners,
+//       short press pushes the horizontal/c-axis slice and long press >= 350ms
+//       pushes the vertical/r-axis slice; on centers or unfolded-net faces,
+//       short press turns CW and long press turns CCW).
+//     * Explicit [Scramble] and [Solve] buttons on the right panel.
+// - Demo mode ("demo <sec>" app arg): Alternates autonomously between
+//   self-scrambling and self-solving.
 package main
 
 import "wedge"
 
-const DEMO_DURATION_MS = 45000
+const (
+	ISO_CX = 86
+	ISO_CY = 108
 
-const COL_BG       = 0x0000
-const COL_BAR      = 0x1084
-const COL_HOME_BG  = 0xA800
-const COL_WHITE    = 0xFFFF
-const COL_YELLOW   = 0xFFE0
-const COL_RED      = 0xF800
-const COL_ORANGE   = 0xFC00
-const COL_GREEN    = 0x07E0
-const COL_BLUE     = 0x031F
-const COL_BLACK    = 0x0000
-const COL_GRAY     = 0x8410
-const COL_DARK     = 0x2104
-const COL_CYAN     = 0x07FF
+	NET_X = 180
+	NET_Y = 32
 
-// 6 faces * 9 stickers = 54 stickers
-// Faces: 0=U (White), 1=D (Yellow), 2=F (Red), 3=B (Orange), 4=L (Green), 5=R (Blue)
+	BTN_X       = 178
+	BTN_W       = 136
+	BTN_H       = 42
+	BTN_SCRAM_Y = 144
+	BTN_SOLVE_Y = 192
+
+	SLIDE_MIN_SQ  = 64  // 8 px drag threshold
+	LONG_PRESS_MS = 350 // >= 350 ms disambiguates corner axis / center CCW
+
+	PHASE_IDLE       = 0
+	PHASE_SCRAMBLING = 1
+	PHASE_HOLD       = 2
+	PHASE_SOLVING    = 3
+
+	MAX_HIST = 2048
+
+	COL_BG        = 0x0000
+	COL_BAR       = 0x1084
+	COL_WHITE     = 0xFFFF
+	COL_YELLOW    = 0xFFE0
+	COL_RED       = 0xF800
+	COL_ORANGE    = 0xFC00
+	COL_GREEN     = 0x07E0
+	COL_BLUE      = 0x031F
+	COL_BLACK     = 0x0000
+	COL_GRAY      = 0x8410
+	COL_DARK      = 0x18C3
+	COL_CYAN      = 0x07FF
+	COL_BTN_SCRAM = 0x9260
+	COL_BTN_SOLVE = 0x0366
+)
+
+// Slices:
+//   0=U (White), 1=D (Yellow), 2=F (Red), 3=B (Orange), 4=L (Green), 5=R (Blue)
+//   6=M (middle vertical, follows L), 7=E (middle equatorial, follows D),
+//   8=S (middle standing, follows F)
 var cube [54]byte
+
+// Commuting-axis reduced move history: entry = (slice << 2) | q, where q in 1..3 (CW quarter-turns mod 4)
+var hist_buf [2048]byte
+var hist_len int
+
+// Active [Solve] playback queue: entry = (slice << 1) | ccw
+var solve_q [4096]byte
+var solve_len int
+var solve_idx int
+
 var rng_state int
+var is_demo int
+var demo_duration_ms int
 var start_ms int
 var last_sec int
-var move_count int
-var last_move_face int
-var last_move_ccw int
-var phase int // 0 = initial solved hold, 1 = scrambling, 2 = scrambled hold
+var phase int
+var scramble_rem int
 var next_step_ms int
 
+var move_count int
+var last_move_slice int
+var last_move_ccw int
+
+// Touch gesture tracking state (supports both small slide and short/long tap)
+var touch_down int
+var touch_x0 int
+var touch_y0 int
+var touch_last_x int
+var touch_last_y int
+var touch_t0 int
+var touch_fired int
+
 func rand_next() int {
-	rng_state = rng_state * 1103515245 + 12345
+	rng_state = rng_state*1103515245 + 12345
 	return (rng_state >> 16) & 0x7FFF
 }
 
@@ -54,26 +109,57 @@ func face_color(c int) int {
 	return COL_BLUE
 }
 
+func slice_axis(s int) int {
+	// 0: Y-axis {U=0, D=1, E=7}
+	// 1: Z-axis {F=2, B=3, S=8}
+	// 2: X-axis {L=4, R=5, M=6}
+	if s == 0 || s == 1 || s == 7 {
+		return 0
+	}
+	if s == 2 || s == 3 || s == 8 {
+		return 1
+	}
+	return 2
+}
+
+func is_cube_solved() int {
+	var f int
+	var i int
+	var center byte
+	for f = 0; f < 6; f = f + 1 {
+		center = cube[f*9+4]
+		for i = 0; i < 9; i = i + 1 {
+			if cube[f*9+i] != center {
+				return 0
+			}
+		}
+	}
+	return 1
+}
+
 func init_cube() {
-	for f := 0; f < 6; f = f + 1 {
-		for i := 0; i < 9; i = i + 1 {
+	var f int
+	var i int
+	for f = 0; f < 6; f = f + 1 {
+		for i = 0; i < 9; i = i + 1 {
 			cube[f*9+i] = byte(f)
 		}
 	}
+	hist_len = 0
+	solve_len = 0
+	solve_idx = 0
 	move_count = 0
-	last_move_face = -1
+	last_move_slice = -1
 	last_move_ccw = 0
 }
 
 func rotate_face_stickers_cw(f int) {
 	base := f * 9
-	// Corners: 0 -> 2 -> 8 -> 6 -> 0
 	t := cube[base+6]
 	cube[base+6] = cube[base+8]
 	cube[base+8] = cube[base+2]
 	cube[base+2] = cube[base+0]
 	cube[base+0] = t
-	// Edges: 1 -> 5 -> 7 -> 3 -> 1
 	t = cube[base+3]
 	cube[base+3] = cube[base+7]
 	cube[base+7] = cube[base+5]
@@ -82,7 +168,6 @@ func rotate_face_stickers_cw(f int) {
 }
 
 func cycle4(a int, b int, c int, d int) {
-	// Shifts a -> b -> c -> d -> a
 	t := cube[d]
 	cube[d] = cube[c]
 	cube[c] = cube[b]
@@ -90,55 +175,148 @@ func cycle4(a int, b int, c int, d int) {
 	cube[a] = t
 }
 
-func rotate_cw(f int) {
-	rotate_face_stickers_cw(f)
-	if f == 0 {
-		// U CW: F(0,1,2) -> L(0,1,2) -> B(0,1,2) -> R(0,1,2) -> F(0,1,2)
+func rotate_slice_cw(s int) {
+	if s < 6 {
+		rotate_face_stickers_cw(s)
+	}
+	if s == 0 {
+		// U CW
 		cycle4(2*9+0, 4*9+0, 3*9+0, 5*9+0)
 		cycle4(2*9+1, 4*9+1, 3*9+1, 5*9+1)
 		cycle4(2*9+2, 4*9+2, 3*9+2, 5*9+2)
-	} else if f == 1 {
-		// D CW: F(6,7,8) -> R(6,7,8) -> B(6,7,8) -> L(6,7,8) -> F(6,7,8)
+	} else if s == 1 {
+		// D CW
 		cycle4(2*9+6, 5*9+6, 3*9+6, 4*9+6)
 		cycle4(2*9+7, 5*9+7, 3*9+7, 4*9+7)
 		cycle4(2*9+8, 5*9+8, 3*9+8, 4*9+8)
-	} else if f == 2 {
-		// F CW: U(6,7,8) -> R(0,3,6) -> D(2,1,0) -> L(8,5,2) -> U(6,7,8)
+	} else if s == 2 {
+		// F CW
 		cycle4(0*9+6, 5*9+0, 1*9+2, 4*9+8)
 		cycle4(0*9+7, 5*9+3, 1*9+1, 4*9+5)
 		cycle4(0*9+8, 5*9+6, 1*9+0, 4*9+2)
-	} else if f == 3 {
-		// B CW: U(2,1,0) -> L(0,3,6) -> D(6,7,8) -> R(8,5,2) -> U(2,1,0)
+	} else if s == 3 {
+		// B CW
 		cycle4(0*9+2, 4*9+0, 1*9+6, 5*9+8)
 		cycle4(0*9+1, 4*9+3, 1*9+7, 5*9+5)
 		cycle4(0*9+0, 4*9+6, 1*9+8, 5*9+2)
-	} else if f == 4 {
-		// L CW: U(0,3,6) -> F(0,3,6) -> D(0,3,6) -> B(8,5,2) -> U(0,3,6)
+	} else if s == 4 {
+		// L CW
 		cycle4(0*9+0, 2*9+0, 1*9+0, 3*9+8)
 		cycle4(0*9+3, 2*9+3, 1*9+3, 3*9+5)
 		cycle4(0*9+6, 2*9+6, 1*9+6, 3*9+2)
-	} else if f == 5 {
-		// R CW: U(8,5,2) -> B(0,3,6) -> D(8,5,2) -> F(8,5,2) -> U(8,5,2)
+	} else if s == 5 {
+		// R CW
 		cycle4(0*9+8, 3*9+0, 1*9+8, 2*9+8)
 		cycle4(0*9+5, 3*9+3, 1*9+5, 2*9+5)
 		cycle4(0*9+2, 3*9+6, 1*9+2, 2*9+2)
+	} else if s == 6 {
+		// M CW (middle slice parallel to L)
+		cycle4(0*9+1, 2*9+1, 1*9+1, 3*9+7)
+		cycle4(0*9+4, 2*9+4, 1*9+4, 3*9+4)
+		cycle4(0*9+7, 2*9+7, 1*9+7, 3*9+1)
+	} else if s == 7 {
+		// E CW (middle slice parallel to D)
+		cycle4(2*9+3, 5*9+3, 3*9+3, 4*9+3)
+		cycle4(2*9+4, 5*9+4, 3*9+4, 4*9+4)
+		cycle4(2*9+5, 5*9+5, 3*9+5, 4*9+5)
+	} else if s == 8 {
+		// S CW (middle slice parallel to F)
+		cycle4(0*9+3, 5*9+1, 1*9+5, 4*9+7)
+		cycle4(0*9+4, 5*9+4, 1*9+4, 4*9+4)
+		cycle4(0*9+5, 5*9+7, 1*9+3, 4*9+1)
 	}
 }
 
-func apply_move(f int, ccw int) {
-	if ccw != 0 {
-		rotate_cw(f)
-		rotate_cw(f)
-		rotate_cw(f)
-	} else {
-		rotate_cw(f)
+func record_move_history(s int, ccw int) {
+	if is_cube_solved() != 0 {
+		hist_len = 0
+		return
 	}
-	last_move_face = f
+	q := 1
+	if ccw != 0 {
+		q = 3
+	}
+	ax := slice_axis(s)
+	i := hist_len - 1
+	var es int
+	var eq int
+	var k int
+	for i >= 0 {
+		es = int(hist_buf[i]) >> 2
+		if slice_axis(es) != ax {
+			break
+		}
+		if es == s {
+			eq = ((int(hist_buf[i]) & 3) + q) & 3
+			if eq == 0 {
+				for k = i; k < hist_len-1; k = k + 1 {
+					hist_buf[k] = hist_buf[k+1]
+				}
+				hist_len = hist_len - 1
+			} else {
+				hist_buf[i] = byte((s << 2) | eq)
+			}
+			return
+		}
+		i = i - 1
+	}
+	if hist_len < MAX_HIST {
+		hist_buf[hist_len] = byte((s << 2) | q)
+		hist_len = hist_len + 1
+	}
+}
+
+func apply_move(s int, ccw int, rec int) {
+	if ccw != 0 {
+		rotate_slice_cw(s)
+		rotate_slice_cw(s)
+		rotate_slice_cw(s)
+	} else {
+		rotate_slice_cw(s)
+	}
+	last_move_slice = s
 	last_move_ccw = ccw
 	move_count = move_count + 1
+	if rec != 0 {
+		record_move_history(s, ccw)
+	} else if is_cube_solved() != 0 {
+		hist_len = 0
+	}
 }
 
-// Draw a filled quadrilateral (x0,y0)-(x1,y1)-(x2,y2)-(x3,y3) with black outline
+func build_solve_queue() {
+	solve_len = 0
+	solve_idx = 0
+	if is_cube_solved() != 0 {
+		hist_len = 0
+		return
+	}
+	i := hist_len - 1
+	var s int
+	var q int
+	var inv_ccw int
+	for i >= 0 && solve_len < 4094 {
+		s = int(hist_buf[i]) >> 2
+		q = int(hist_buf[i]) & 3
+		if q == 1 {
+			// CW -> undo with 1 CCW turn
+			solve_q[solve_len] = byte((s << 1) | 1)
+			solve_len = solve_len + 1
+		} else if q == 3 {
+			// CCW -> undo with 1 CW turn
+			solve_q[solve_len] = byte((s << 1) | 0)
+			solve_len = solve_len + 1
+		} else if q == 2 {
+			// 180 -> undo with two 90-degree turns
+			inv_ccw = 0
+			solve_q[solve_len] = byte((s << 1) | inv_ccw)
+			solve_q[solve_len+1] = byte((s << 1) | inv_ccw)
+			solve_len = solve_len + 2
+		}
+		i = i - 1
+	}
+}
+
 func draw_quad(x0 int, y0 int, x1 int, y1 int, x2 int, y2 int, x3 int, y3 int, col int) {
 	tft_fill_triangle(x0, y0, x1, y1, x2, y2, col)
 	tft_fill_triangle(x0, y0, x2, y2, x3, y3, col)
@@ -148,82 +326,51 @@ func draw_quad(x0 int, y0 int, x1 int, y1 int, x2 int, y2 int, x3 int, y3 int, c
 	tft_draw_line(x3, y3, x0, y0, COL_BLACK)
 }
 
-// Render 3D Isometric Cube centered at (cx, cy)
-// Shows U (top), F (front-left), R (front-right)
-// Isometric vectors:
-//   u_right = (+22, +11)
-//   u_front = (-22, +11)
-//   v_down  = (  0, +24)
 func draw_iso_cube() {
-	cx := 92
-	cy := 102
+	cx := ISO_CX
+	cy := ISO_CY
+	var r int
+	var c int
+	var col int
+	var x0 int
+	var y0 int
 
-	// Draw black backing hexagon so gaps look like dark cube plastic
-	// Top-back apex: (cx, cy - 66)
-	// Left-top: (cx - 66, cy - 33)
-	// Right-top: (cx + 66, cy - 33)
-	// Center: (cx, cy)
-	// Left-bottom: (cx - 66, cy + 39)
-	// Right-bottom: (cx + 66, cy + 39)
-	// Bottom apex: (cx, cy + 72)
-
-	// 1. Top Face (U = face 0): r=0..2 goes back-to-front (-22,+11), c=0..2 goes left-to-right (+22,+11)
+	// 1. Top Face (U = 0)
 	top_x := cx
 	top_y := cy - 66
-	for r := 0; r < 3; r = r + 1 {
-		for c := 0; c < 3; c = c + 1 {
-			col := face_color(int(cube[0*9+r*3+c]))
-			x0 := top_x + c*22 - r*22
-			y0 := top_y + c*11 + r*11
-			x1 := x0 + 22
-			y1 := y0 + 11
-			x2 := x0
-			y2 := y0 + 22
-			x3 := x0 - 22
-			y3 := y0 + 11
-			draw_quad(x0, y0, x1, y1, x2, y2, x3, y3, col)
+	for r = 0; r < 3; r = r + 1 {
+		for c = 0; c < 3; c = c + 1 {
+			col = face_color(int(cube[0*9+r*3+c]))
+			x0 = top_x + c*22 - r*22
+			y0 = top_y + c*11 + r*11
+			draw_quad(x0, y0, x0+22, y0+11, x0, y0+22, x0-22, y0+11, col)
 		}
 	}
 
-	// 2. Front-Left Face (F = face 2): top-left is (cx-66, cy-33)
-	// c=0..2 goes (+22, +11), r=0..2 goes (0, +24)
+	// 2. Front-Left Face (F = 2)
 	fl_x := cx - 66
 	fl_y := cy - 33
-	for r := 0; r < 3; r = r + 1 {
-		for c := 0; c < 3; c = c + 1 {
-			col := face_color(int(cube[2*9+r*3+c]))
-			x0 := fl_x + c*22
-			y0 := fl_y + c*11 + r*24
-			x1 := x0 + 22
-			y1 := y0 + 11
-			x2 := x1
-			y2 := y1 + 24
-			x3 := x0
-			y3 := y0 + 24
-			draw_quad(x0, y0, x1, y1, x2, y2, x3, y3, col)
+	for r = 0; r < 3; r = r + 1 {
+		for c = 0; c < 3; c = c + 1 {
+			col = face_color(int(cube[2*9+r*3+c]))
+			x0 = fl_x + c*22
+			y0 = fl_y + c*11 + r*24
+			draw_quad(x0, y0, x0+22, y0+11, x0+22, y0+35, x0, y0+24, col)
 		}
 	}
 
-	// 3. Front-Right Face (R = face 5): top-left is (cx, cy)
-	// c=0..2 goes (+22, -11), r=0..2 goes (0, +24)
+	// 3. Front-Right Face (R = 5)
 	fr_x := cx
 	fr_y := cy
-	for r := 0; r < 3; r = r + 1 {
-		for c := 0; c < 3; c = c + 1 {
-			col := face_color(int(cube[5*9+r*3+c]))
-			x0 := fr_x + c*22
-			y0 := fr_y - c*11 + r*24
-			x1 := x0 + 22
-			y1 := y0 - 11
-			x2 := x1
-			y2 := y1 + 24
-			x3 := x0
-			y3 := y0 + 24
-			draw_quad(x0, y0, x1, y1, x2, y2, x3, y3, col)
+	for r = 0; r < 3; r = r + 1 {
+		for c = 0; c < 3; c = c + 1 {
+			col = face_color(int(cube[5*9+r*3+c]))
+			x0 = fr_x + c*22
+			y0 = fr_y - c*11 + r*24
+			draw_quad(x0, y0, x0+22, y0-11, x0+22, y0+13, x0, y0+24, col)
 		}
 	}
 
-	// Outer crisp wireframe highlight
 	tft_draw_line(cx, cy-66, cx+66, cy-33, COL_GRAY)
 	tft_draw_line(cx, cy-66, cx-66, cy-33, COL_GRAY)
 	tft_draw_line(cx-66, cy-33, cx, cy, COL_GRAY)
@@ -236,107 +383,451 @@ func draw_iso_cube() {
 }
 
 func draw_net_face(f int, bx int, by int) {
-	// Highlight border if this face was the last move
 	bcol := COL_DARK
-	if f == last_move_face {
+	if f == last_move_slice {
 		bcol = COL_CYAN
 	}
-	tft_fill_rect(bx-2, by-2, 34, 34, bcol)
-	for r := 0; r < 3; r = r + 1 {
-		for c := 0; c < 3; c = c + 1 {
-			col := face_color(int(cube[f*9+r*3+c]))
-			tft_fill_rect(bx+c*10, by+r*10, 9, 9, col)
+	tft_fill_rect(bx-2, by-2, 33, 33, bcol)
+	var r int
+	var c int
+	for r = 0; r < 3; r = r + 1 {
+		for c = 0; c < 3; c = c + 1 {
+			tft_fill_rect(bx+c*10, by+r*10, 9, 9, face_color(int(cube[f*9+r*3+c])))
 		}
 	}
 }
 
-// Draw 6-face unfolded net on right side (x = 178..316)
-// Layout:
-//       [U]
-//   [L] [F] [R] [B]
-//       [D]
 func draw_unfolded_net() {
-	nx := 180
-	ny := 42
-	// U (0) above F
-	draw_net_face(0, nx+34, ny)
-	// L (4), F (2), R (5), B (3) middle row
-	draw_net_face(4, nx, ny+34)
-	draw_net_face(2, nx+34, ny+34)
-	draw_net_face(5, nx+68, ny+34)
-	draw_net_face(3, nx+102, ny+34)
-	// D (1) below F
-	draw_net_face(1, nx+34, ny+68)
+	draw_net_face(0, NET_X+34, NET_Y)
+	draw_net_face(4, NET_X, NET_Y+34)
+	draw_net_face(2, NET_X+34, NET_Y+34)
+	draw_net_face(5, NET_X+68, NET_Y+34)
+	draw_net_face(3, NET_X+102, NET_Y+34)
+	draw_net_face(1, NET_X+34, NET_Y+68)
 }
 
-func draw_move_name(f int, ccw int, x int, y int) {
-	if f == 0 {
-		tft_draw_string(x, y, "U", COL_CYAN, COL_DARK, 2)
-	} else if f == 1 {
-		tft_draw_string(x, y, "D", COL_CYAN, COL_DARK, 2)
-	} else if f == 2 {
-		tft_draw_string(x, y, "F", COL_CYAN, COL_DARK, 2)
-	} else if f == 3 {
-		tft_draw_string(x, y, "B", COL_CYAN, COL_DARK, 2)
-	} else if f == 4 {
-		tft_draw_string(x, y, "L", COL_CYAN, COL_DARK, 2)
-	} else if f == 5 {
-		tft_draw_string(x, y, "R", COL_CYAN, COL_DARK, 2)
+func draw_slice_name(s int, ccw int, x int, y int, bg int) {
+	names := "UDFBLRMES"
+	if s >= 0 && s < 9 {
+		tft_draw_char(x, y, int(names[s]), COL_CYAN, bg, 1)
 	}
 	if ccw != 0 {
-		tft_draw_string(x+12, y, "'", COL_CYAN, COL_DARK, 2)
+		tft_draw_char(x+6, y, '\'', COL_CYAN, bg, 1)
 	} else {
-		tft_draw_string(x+12, y, " ", COL_CYAN, COL_DARK, 2)
+		tft_draw_char(x+6, y, ' ', COL_CYAN, bg, 1)
 	}
+}
+
+func draw_buttons() {
+	scramBg := COL_BTN_SCRAM
+	scramBorder := COL_ORANGE
+	if phase == PHASE_SCRAMBLING {
+		scramBg = COL_ORANGE
+		scramBorder = COL_WHITE
+	}
+	tft_fill_round_rect(BTN_X, BTN_SCRAM_Y, BTN_W, BTN_H, 5, scramBg)
+	tft_draw_round_rect(BTN_X, BTN_SCRAM_Y, BTN_W, BTN_H, 5, scramBorder)
+
+	solveBg := COL_BTN_SOLVE
+	solveBorder := COL_CYAN
+	if phase == PHASE_SOLVING {
+		solveBg = 0x0550
+		solveBorder = COL_WHITE
+	}
+	tft_fill_round_rect(BTN_X, BTN_SOLVE_Y, BTN_W, BTN_H, 5, solveBg)
+	tft_draw_round_rect(BTN_X, BTN_SOLVE_Y, BTN_W, BTN_H, 5, solveBorder)
+
+	tft_set_text_datum(MC_DATUM)
+	tft_set_text_color(COL_WHITE, scramBg)
+	tft_draw_string("Scramble", BTN_X+BTN_W/2, BTN_SCRAM_Y+BTN_H/2, 2)
+	tft_set_text_color(COL_WHITE, solveBg)
+	tft_draw_string("Solve", BTN_X+BTN_W/2, BTN_SOLVE_Y+BTN_H/2, 2)
+	tft_set_text_datum(TL_DATUM)
 }
 
 func draw_status_panel() {
-	tft_fill_round_rect(178, 152, 134, 78, 4, COL_DARK)
-	tft_draw_round_rect(178, 152, 134, 78, 4, COL_GRAY)
+	tft_fill_round_rect(8, 188, 160, 46, 4, COL_DARK)
+	tft_draw_round_rect(8, 188, 160, 46, 4, COL_GRAY)
 
-	if phase == 0 {
-		tft_draw_string(186, 160, "STATE: SOLVED   ", COL_GREEN, COL_DARK, 1)
-	} else if phase == 1 {
-		tft_draw_string(186, 160, "SCRAMBLING CUBE ", COL_YELLOW, COL_DARK, 1)
+	if phase == PHASE_SCRAMBLING {
+		tft_draw_string(14, 194, "SCRAMBLING...     ", COL_YELLOW, COL_DARK, 1)
+	} else if phase == PHASE_SOLVING {
+		tft_draw_string(14, 194, "SOLVING...        ", COL_CYAN, COL_DARK, 1)
+	} else if is_cube_solved() != 0 {
+		tft_draw_string(14, 194, "STATE: SOLVED!    ", COL_GREEN, COL_DARK, 1)
 	} else {
-		tft_draw_string(186, 160, "STATE: SCRAMBLED", COL_ORANGE, COL_DARK, 1)
+		tft_draw_string(14, 194, "YOUR TURN         ", COL_ORANGE, COL_DARK, 1)
 	}
 
-	tft_draw_string(186, 178, "MOVES:", COL_WHITE, COL_DARK, 1)
-	tft_fill_rect(228, 178, 36, 10, COL_DARK)
-	tft_draw_int(228, 178, move_count, COL_CYAN, COL_DARK, 1)
+	tft_draw_string(14, 208, "MOVES:", COL_GRAY, COL_DARK, 1)
+	tft_fill_rect(52, 208, 34, 10, COL_DARK)
+	tft_draw_int(52, 208, move_count, COL_WHITE, COL_DARK, 1)
 
-	tft_draw_string(186, 198, "TURN:", COL_WHITE, COL_DARK, 1)
-	tft_fill_rect(228, 194, 40, 20, COL_DARK)
-	if last_move_face >= 0 {
-		draw_move_name(last_move_face, last_move_ccw, 232, 194)
+	tft_draw_string(92, 208, "TURN:", COL_GRAY, COL_DARK, 1)
+	tft_fill_rect(126, 208, 30, 10, COL_DARK)
+	if last_move_slice >= 0 {
+		draw_slice_name(last_move_slice, last_move_ccw, 128, 208, COL_DARK)
 	} else {
-		tft_draw_string(232, 198, "NONE", COL_GRAY, COL_DARK, 1)
+		tft_draw_string(128, 208, "-", COL_GRAY, COL_DARK, 1)
 	}
 
-	// Bottom caption under 3D cube
-	tft_fill_rect(16, 196, 150, 30, COL_BG)
-	tft_draw_string(22, 198, "3D ISOMETRIC (U/F/R)", COL_GRAY, COL_BG, 1)
-	tft_draw_string(22, 212, "6-FACE UNFOLDED NET", COL_GRAY, COL_BG, 1)
+	tft_draw_string(14, 221, "Slide spot or tap/hold", COL_GRAY, COL_DARK, 1)
+	draw_buttons()
 }
 
 func draw_header(rem_sec int) {
 	tft_fill_rect(0, 0, 320, 24, COL_BAR)
 	DrawExitWedge()
-
-	tft_draw_string(70, 8, "RUBIK DEMO: SOLVED->SCRAMBLED", COL_YELLOW, COL_BAR, 1)
-
-	tft_fill_rect(280, 6, 36, 12, COL_BAR)
-	tft_draw_int(284, 8, rem_sec, COL_CYAN, COL_BAR, 1)
-	tft_draw_string(304, 8, "s", COL_CYAN, COL_BAR, 1)
+	if is_demo != 0 {
+		tft_draw_string(68, 8, "RUBIK'S CUBE (DEMO MODE)", COL_YELLOW, COL_BAR, 1)
+		if rem_sec >= 0 {
+			tft_fill_rect(276, 6, 40, 12, COL_BAR)
+			tft_draw_int(280, 8, rem_sec, COL_CYAN, COL_BAR, 1)
+			tft_draw_string(304, 8, "s", COL_CYAN, COL_BAR, 1)
+		}
+	} else {
+		tft_draw_string(24, 8, "RUBIK'S CUBE  -  SLIDE OR PUSH SLICE", COL_YELLOW, COL_BAR, 1)
+	}
 }
 
-func check_exit() {
-	_, _, _ = os_read_touch()
-	if os_serial_available() > 0 {
-		ch := os_serial_read()
-		if ch == 'q' || ch == 'Q' || ch == 3 {
-			os_exit(0)
+func redraw_all_cube() {
+	draw_iso_cube()
+	draw_unfolded_net()
+	draw_status_panel()
+}
+
+// Hit-test 3D isometric cube: returns packed ((face << 4) | (r << 2) | c), or -1 if miss
+func hit_iso_sticker(tx int, ty int) int {
+	cx := ISO_CX
+	cy := ISO_CY
+
+	// 1. Top diamond U (face 0)
+	u_num := 2*(ty-cy+66) + (tx - cx)
+	v_num := 2*(ty-cy+66) - (tx - cx)
+	if u_num >= 0 && u_num < 132 && v_num >= 0 && v_num < 132 {
+		return (0 << 4) | ((v_num / 44) << 2) | (u_num / 44)
+	}
+
+	// 2. Front-Left parallelogram F (face 2)
+	dx_f := tx - (cx - 66)
+	if dx_f >= 0 && dx_f < 66 {
+		dy_f := 2*(ty-(cy-33)) - dx_f
+		if dy_f >= 0 && dy_f < 144 {
+			return (2 << 4) | ((dy_f / 48) << 2) | (dx_f / 22)
+		}
+	}
+
+	// 3. Front-Right parallelogram R (face 5)
+	dx_r := tx - cx
+	if dx_r >= 0 && dx_r < 66 {
+		dy_r := 2*(ty-cy) + dx_r
+		if dy_r >= 0 && dy_r < 144 {
+			return (5 << 4) | ((dy_r / 48) << 2) | (dx_r / 22)
+		}
+	}
+
+	return -1
+}
+
+// Hit-test 6-face unfolded net: returns face 0..5, or -1 if miss
+func hit_net_face(tx int, ty int) int {
+	if tx < NET_X-2 || ty < NET_Y-2 {
+		return -1
+	}
+	col := (tx - (NET_X - 2)) / 34
+	row := (ty - (NET_Y - 2)) / 34
+	if row == 0 && col == 1 {
+		return 0
+	}
+	if row == 1 {
+		if col == 0 {
+			return 4
+		}
+		if col == 1 {
+			return 2
+		}
+		if col == 2 {
+			return 5
+		}
+		if col == 3 {
+			return 3
+		}
+	}
+	if row == 2 && col == 1 {
+		return 1
+	}
+	return -1
+}
+
+// Converts (face in {0,2,5}, along_r in {0,1}, idx in 0..2, pos_dir in {0,1}) -> (slice<<1)|ccw
+func map_slide_to_move(face int, along_r int, idx int, pos_dir int) int {
+	s := 0
+	ccw := 0
+	if face == 0 {
+		if along_r == 0 {
+			// U +-c (L <-> R)
+			if idx == 0 {
+				s = 3
+				ccw = 1
+			} else if idx == 1 {
+				s = 8
+				ccw = 0
+			} else {
+				s = 2
+				ccw = 0
+			}
+		} else {
+			// U +-r (B <-> F)
+			if idx == 0 {
+				s = 4
+				ccw = 0
+			} else if idx == 1 {
+				s = 6
+				ccw = 0
+			} else {
+				s = 5
+				ccw = 1
+			}
+		}
+	} else if face == 2 {
+		if along_r == 0 {
+			// F +-c (L <-> R)
+			if idx == 0 {
+				s = 0
+				ccw = 1
+			} else if idx == 1 {
+				s = 7
+				ccw = 0
+			} else {
+				s = 1
+				ccw = 0
+			}
+		} else {
+			// F +-r (U <-> D)
+			if idx == 0 {
+				s = 4
+				ccw = 0
+			} else if idx == 1 {
+				s = 6
+				ccw = 0
+			} else {
+				s = 5
+				ccw = 1
+			}
+		}
+	} else {
+		if along_r == 0 {
+			// R +-c (F <-> B)
+			if idx == 0 {
+				s = 0
+				ccw = 1
+			} else if idx == 1 {
+				s = 7
+				ccw = 0
+			} else {
+				s = 1
+				ccw = 0
+			}
+		} else {
+			// R +-r (U <-> D)
+			if idx == 0 {
+				s = 2
+				ccw = 0
+			} else if idx == 1 {
+				s = 8
+				ccw = 0
+			} else {
+				s = 3
+				ccw = 1
+			}
+		}
+	}
+	if pos_dir == 0 {
+		ccw = 1 - ccw
+	}
+	return (s << 1) | ccw
+}
+
+func start_scramble(steps int, now int) {
+	phase = PHASE_SCRAMBLING
+	scramble_rem = steps
+	next_step_ms = now
+	draw_status_panel()
+}
+
+func start_solve(now int) {
+	build_solve_queue()
+	if solve_len <= 0 {
+		phase = PHASE_IDLE
+		draw_status_panel()
+		return
+	}
+	phase = PHASE_SOLVING
+	next_step_ms = now
+	draw_status_panel()
+}
+
+func execute_iso_slide(hit int, dx int, dy int) {
+	face := (hit >> 4) & 7
+	r := (hit >> 2) & 3
+	c := hit & 3
+
+	ac := 0
+	ar := 0
+	if face == 0 {
+		// U basis: e_c = (+22,+11), e_r = (-22,+11)
+		ac = dx + 2*dy
+		ar = -dx + 2*dy
+	} else if face == 2 {
+		// F basis: e_c = (+22,+11), e_r = (0,+24) -> inverse: ac ~ 24*dx, ar ~ 22*dy - 11*dx
+		ac = 24 * dx
+		ar = 22*dy - 11*dx
+	} else {
+		// R basis: e_c = (+22,-11), e_r = (0,+24) -> inverse: ac ~ 24*dx, ar ~ 22*dy + 11*dx
+		ac = 24 * dx
+		ar = 22*dy + 11*dx
+	}
+
+	along_r := 0
+	idx := r
+	pos_dir := 1
+	if abs(ar) > abs(ac) {
+		along_r = 1
+		idx = c
+		if ar < 0 {
+			pos_dir = 0
+		}
+	} else {
+		if ac < 0 {
+			pos_dir = 0
+		}
+	}
+
+	mv := map_slide_to_move(face, along_r, idx, pos_dir)
+	phase = PHASE_IDLE
+	apply_move(mv>>1, mv&1, 1)
+	redraw_all_cube()
+}
+
+// Stationary tap ("push" inward from touched border; short vs long press disambiguates corners)
+func execute_iso_tap(hit int, is_long int) {
+	face := (hit >> 4) & 7
+	r := (hit >> 2) & 3
+	c := hit & 3
+
+	// Center sticker: rotate that face CW (short) or CCW (long)
+	if r == 1 && c == 1 {
+		phase = PHASE_IDLE
+		apply_move(face, is_long, 1)
+		redraw_all_cube()
+		return
+	}
+
+	along_r := 0
+	idx := r
+	pos_dir := 1
+
+	if c == 1 {
+		// Top/bottom middle edge (r=0 or r=2): push inward along col 1 (middle slice)
+		along_r = 1
+		idx = 1
+		if r == 2 {
+			pos_dir = 0
+		}
+		if is_long != 0 {
+			pos_dir = 1 - pos_dir
+		}
+	} else if r == 1 {
+		// Left/right middle edge (c=0 or c=2): push inward along row 1 (middle slice)
+		along_r = 0
+		idx = 1
+		if c == 2 {
+			pos_dir = 0
+		}
+		if is_long != 0 {
+			pos_dir = 1 - pos_dir
+		}
+	} else {
+		// Corner (r in {0,2}, c in {0,2}):
+		// Short press pushes inward along c-axis (row r slice);
+		// Long press pushes inward along r-axis (col c slice).
+		if is_long == 0 {
+			along_r = 0
+			idx = r
+			if c == 2 {
+				pos_dir = 0
+			}
+		} else {
+			along_r = 1
+			idx = c
+			if r == 2 {
+				pos_dir = 0
+			}
+		}
+	}
+
+	mv := map_slide_to_move(face, along_r, idx, pos_dir)
+	phase = PHASE_IDLE
+	apply_move(mv>>1, mv&1, 1)
+	redraw_all_cube()
+}
+
+func handle_touch_release(x0 int, y0 int, x1 int, y1 int, held_ms int, now int) {
+	// 1. [Scramble] and [Solve] buttons
+	if x0 >= BTN_X && x0 < BTN_X+BTN_W {
+		if y0 >= BTN_SCRAM_Y && y0 < BTN_SCRAM_Y+BTN_H {
+			start_scramble(20, now)
+			return
+		}
+		if y0 >= BTN_SOLVE_Y && y0 < BTN_SOLVE_Y+BTN_H {
+			start_solve(now)
+			return
+		}
+	}
+
+	is_long := 0
+	if held_ms >= LONG_PRESS_MS {
+		is_long = 1
+	}
+
+	// 2. 3D Isometric Cube (supports both small slide and short/long tap)
+	hit := hit_iso_sticker(x0, y0)
+	if hit >= 0 {
+		dx := x1 - x0
+		dy := y1 - y0
+		if dx*dx+dy*dy >= SLIDE_MIN_SQ {
+			execute_iso_slide(hit, dx, dy)
+		} else {
+			execute_iso_tap(hit, is_long)
+		}
+		return
+	}
+
+	// 3. 6-Face Unfolded Net (tap face to rotate CW, long-press for CCW)
+	nf := hit_net_face(x0, y0)
+	if nf >= 0 {
+		phase = PHASE_IDLE
+		apply_move(nf, is_long, 1)
+		redraw_all_cube()
+	}
+}
+
+func parse_demo_arg() {
+	var argBuf [24]byte
+	is_demo = 0
+	demo_duration_ms = 45000
+	n := os_get_app_arg(&argBuf[0], 23)
+	if n > 0 && (argBuf[0] == 'd' || argBuf[0] == 'D') {
+		is_demo = 1
+		sec := 0
+		var i int
+		for i = 0; i < n; i = i + 1 {
+			if argBuf[i] >= '0' && argBuf[i] <= '9' {
+				sec = sec*10 + int(argBuf[i]-'0')
+			}
+		}
+		if sec >= 5 {
+			demo_duration_ms = sec * 1000
 		}
 	}
 }
@@ -347,62 +838,169 @@ func main() {
 		rng_state = 314159
 	}
 
+	parse_demo_arg()
 	tft_fill_rect(0, 0, 320, 240, COL_BG)
 	init_cube()
 
 	start_ms = os_millis()
 	last_sec = -1
-	phase = 0
-	next_step_ms = start_ms + 3500
+	phase = PHASE_IDLE
+	touch_down = 0
+	touch_fired = 0
 
-	draw_header(45)
-	draw_iso_cube()
-	draw_unfolded_net()
-	draw_status_panel()
+	if is_demo != 0 {
+		next_step_ms = start_ms + 1400
+		draw_header(demo_duration_ms / 1000)
+	} else {
+		draw_header(-1)
+	}
+	redraw_all_cube()
 
 	for {
 		now := os_millis()
-		elapsed := now - start_ms
-		if elapsed >= DEMO_DURATION_MS {
-			os_exit(0)
-		}
 
-		rem_sec := (DEMO_DURATION_MS - elapsed + 999) / 1000
-		if rem_sec != last_sec {
-			last_sec = rem_sec
-			draw_header(rem_sec)
-		}
-
-		check_exit()
-
-		if now >= next_step_ms {
-			if phase == 0 {
-				phase = 1
+		if os_serial_available() > 0 {
+			ch := os_serial_read()
+			if ch == 'q' || ch == 'Q' || ch == 3 {
+				os_exit(0)
 			}
-			if phase == 1 {
-				// Pick a random face different from the immediately previous face
-				// so we never undo our just-performed move
-				f := rand_next() % 6
-				if f == last_move_face {
-					f = (f + 1 + (rand_next() % 5)) % 6
+		}
+
+		touched, tx, ty := os_read_touch()
+		if touched {
+			if is_demo != 0 {
+				os_exit(0)
+			}
+			if touch_down == 0 {
+				touch_down = 1
+				touch_fired = 0
+				touch_x0 = tx
+				touch_y0 = ty
+				touch_last_x = tx
+				touch_last_y = ty
+				touch_t0 = now
+				if tx >= BTN_X && tx < BTN_X+BTN_W {
+					if ty >= BTN_SCRAM_Y && ty < BTN_SCRAM_Y+BTN_H {
+						touch_fired = 1
+						start_scramble(20, now)
+					} else if ty >= BTN_SOLVE_Y && ty < BTN_SOLVE_Y+BTN_H {
+						touch_fired = 1
+						start_solve(now)
+					}
 				}
-				ccw := rand_next() & 1
-				apply_move(f, ccw)
+			} else {
+				touch_last_x = tx
+				touch_last_y = ty
+				// Fire slide immediately once finger moves >= 10 px on a 3D sticker!
+				if touch_fired == 0 {
+					dx := tx - touch_x0
+					dy := ty - touch_y0
+					if dx*dx+dy*dy >= 100 {
+						hit := hit_iso_sticker(touch_x0, touch_y0)
+						if hit >= 0 {
+							touch_fired = 1
+							execute_iso_slide(hit, dx, dy)
+						}
+					}
+				}
+			}
+		} else if touch_down != 0 {
+			touch_down = 0
+			if touch_fired == 0 {
+				handle_touch_release(touch_x0, touch_y0, touch_last_x, touch_last_y, now-touch_t0, now)
+			}
+		}
 
-				draw_iso_cube()
-				draw_unfolded_net()
-				draw_status_panel()
+		if is_demo != 0 {
+			elapsed := now - start_ms
+			if elapsed >= demo_duration_ms {
+				os_exit(0)
+			}
+			rem_sec := (demo_duration_ms - elapsed + 999) / 1000
+			if rem_sec != last_sec {
+				last_sec = rem_sec
+				draw_header(rem_sec)
+			}
 
-				if move_count >= 38 {
-					phase = 2
-					draw_status_panel()
-					next_step_ms = now + 10000
+			if now >= next_step_ms {
+				if phase == PHASE_IDLE {
+					start_scramble(20, now+120)
+				} else if phase == PHASE_SCRAMBLING {
+					f := rand_next() % 6
+					if f == last_move_slice {
+						f = (f + 1 + (rand_next() % 5)) % 6
+					}
+					apply_move(f, rand_next()&1, 1)
+					redraw_all_cube()
+					scramble_rem = scramble_rem - 1
+					if scramble_rem <= 0 {
+						phase = PHASE_HOLD
+						draw_status_panel()
+						next_step_ms = now + 1200
+					} else {
+						next_step_ms = now + 220
+					}
+				} else if phase == PHASE_HOLD {
+					start_solve(now + 150)
+				} else if phase == PHASE_SOLVING {
+					if solve_idx < solve_len {
+						mv := int(solve_q[solve_idx])
+						solve_idx = solve_idx + 1
+						apply_move(mv>>1, mv&1, 0)
+						if solve_idx >= solve_len {
+							hist_len = 0
+							phase = PHASE_IDLE
+							redraw_all_cube()
+							next_step_ms = now + 1600
+						} else {
+							redraw_all_cube()
+							next_step_ms = now + 220
+						}
+					} else {
+						phase = PHASE_IDLE
+						draw_status_panel()
+						next_step_ms = now + 1600
+					}
+				}
+			}
+		} else {
+			// Interactive mode: step active [Scramble] or [Solve] animation
+			if phase == PHASE_SCRAMBLING && now >= next_step_ms {
+				if scramble_rem > 0 {
+					f := rand_next() % 6
+					if f == last_move_slice {
+						f = (f + 1 + (rand_next() % 5)) % 6
+					}
+					apply_move(f, rand_next()&1, 1)
+					scramble_rem = scramble_rem - 1
+					if scramble_rem <= 0 {
+						phase = PHASE_IDLE
+						move_count = 0
+					}
+					redraw_all_cube()
+					next_step_ms = os_millis() + 65
 				} else {
-					next_step_ms = now + 900
+					phase = PHASE_IDLE
+					draw_status_panel()
+				}
+			} else if phase == PHASE_SOLVING && now >= next_step_ms {
+				if solve_idx < solve_len {
+					mv := int(solve_q[solve_idx])
+					solve_idx = solve_idx + 1
+					apply_move(mv>>1, mv&1, 0)
+					if solve_idx >= solve_len {
+						hist_len = 0
+						phase = PHASE_IDLE
+					}
+					redraw_all_cube()
+					next_step_ms = os_millis() + 100
+				} else {
+					phase = PHASE_IDLE
+					draw_status_panel()
 				}
 			}
 		}
 
-		os_delay_ms(20)
+		os_delay_ms(14)
 	}
 }

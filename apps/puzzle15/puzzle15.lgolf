@@ -1,61 +1,114 @@
-// 15-Puzzle Autonomous Demo for Lakatos OS (320x240 Landscape)
-// Autonomous 45-second sliding-tile puzzle demo: starts solved, performs
-// smooth animated scrambles, and solves the puzzle back to the canonical
-// 1..15 order while displaying Manhattan distance and tile metrics.
+// 15-Puzzle Interactive Game & Autonomous Demo for Lakatos OS (320x240)
+// - Interactive mode (default): Tap any tile in the same row or column as the
+//   hole to slide 1, 2, or 3 tiles towards/into the hole; tap [Scramble] or
+//   [Solve] on the right-hand control panel at any time.
+// - Demo mode ("demo <sec>" app arg): Alternates autonomously between
+//   self-scrambling and self-solving.
 package main
 
 import "wedge"
 
-const DEMO_DURATION_MS = 45000
+const (
+	BOARD_X    = 12
+	BOARD_Y    = 34
+	TILE_PITCH = 48
+	TILE_SZ    = 44
 
-const BOARD_X = 14
-const BOARD_Y = 34
-const TILE_PITCH = 48
-const TILE_SZ = 44
+	PANEL_X = 210
+	PANEL_Y = 32
+	PANEL_W = 104
 
-const COL_BG       = 0x0000
-const COL_BAR      = 0x1084
-const COL_HOME_BG  = 0xA800
-const COL_FRAME    = 0x3186
-const COL_WELL     = 0x0000
-const COL_TILE_HOME = 0x1485 // Teal-green when tile is in its solved spot
-const COL_TILE_ODD  = 0x8904 // Classic warm mahogany/red
-const COL_TILE_EVEN = 0x2230 // Classic royal navy
-const COL_WHITE    = 0xFFFF
-const COL_YELLOW   = 0xFFE0
-const COL_CYAN     = 0x07FF
-const COL_GREEN    = 0x07E0
-const COL_ORANGE   = 0xFC00
-const COL_GRAY     = 0x8410
-const COL_DARK     = 0x18C3
+	BTN_SCRAM_Y = 150
+	BTN_SOLVE_Y = 192
+	BTN_H       = 38
+
+	PHASE_IDLE       = 0
+	PHASE_SCRAMBLING = 1
+	PHASE_HOLD       = 2
+	PHASE_SOLVING    = 3
+
+	COL_BG        = 0x0000
+	COL_BAR       = 0x1084
+	COL_FRAME     = 0x3186
+	COL_WELL      = 0x0000
+	COL_TILE_HOME = 0x1485 // Teal-green when tile is in its solved spot
+	COL_TILE_ODD  = 0x8904 // Classic warm mahogany/red
+	COL_TILE_EVEN = 0x2230 // Classic royal navy
+	COL_WHITE     = 0xFFFF
+	COL_YELLOW    = 0xFFE0
+	COL_CYAN      = 0x07FF
+	COL_GREEN     = 0x07E0
+	COL_ORANGE    = 0xFC00
+	COL_GRAY      = 0x8410
+	COL_DARK      = 0x18C3
+	COL_BTN_SCRAM = 0x9260
+	COL_BTN_SOLVE = 0x0366
+)
 
 var board [16]byte
 var blank_pos int
 var prev_blank int
-var history [40]byte
-var hist_len int
 
-var phase int // 0=SOLVED hold, 1=SCRAMBLING, 2=SCRAMBLED hold, 3=SOLVING
+// Peephole-canceling move history (for ultra-short undo when shorter than BFS)
+var history [256]byte
+var hist_len int
+var hist_valid int
+
+// Active animated solution path
+var solve_path [256]byte
+var solve_len int
+var solve_idx int
+
+// 9-stage exact BFS tables (4096 states = 16 * 16 * 16 for (p1, p2, blank))
+var bfs_vis [4096]byte
+var bfs_parent [4096]uint16
+var bfs_move [4096]byte
+var bfs_queue [4096]uint16
+
+var phase int
+var scramble_rem int
 var move_count int
 var rng_state int
+var is_demo int
+var demo_duration_ms int
 var start_ms int
 var last_sec int
 var next_action_ms int
 
 func rand_next() int {
-	rng_state = rng_state * 1103515245 + 12345
+	rng_state = rng_state*1103515245 + 12345
 	return (rng_state >> 16) & 0x7FFF
 }
 
 func init_solved() {
-	for i := 0; i < 15; i = i + 1 {
+	var i int
+	for i = 0; i < 15; i = i + 1 {
 		board[i] = byte(i + 1)
 	}
 	board[15] = 0
 	blank_pos = 15
 	prev_blank = -1
 	hist_len = 0
+	hist_valid = 1
+	solve_len = 0
+	solve_idx = 0
 	move_count = 0
+}
+
+func record_history_step(old_blank int, new_blank int) {
+	if hist_valid == 0 {
+		return
+	}
+	if hist_len > 0 && int(history[hist_len-1]) == new_blank {
+		hist_len = hist_len - 1
+		return
+	}
+	if hist_len < 256 {
+		history[hist_len] = byte(old_blank)
+		hist_len = hist_len + 1
+	} else {
+		hist_valid = 0
+	}
 }
 
 func tile_color(val int, idx int) int {
@@ -77,40 +130,33 @@ func draw_single_tile_at(px int, py int, val int, idx int) {
 	tft_fill_round_rect(px, py, TILE_SZ, TILE_SZ, 5, col)
 	tft_draw_round_rect(px, py, TILE_SZ, TILE_SZ, 5, COL_WHITE)
 
-	// Center number (font size 2 is 12px wide per digit, 16px tall)
 	tx := px + 16
 	if val >= 10 {
 		tx = px + 10
 	}
-	ty := py + 14
-	tft_draw_int(tx, ty, val, COL_WHITE, col, 2)
+	tft_draw_int(tx, py+14, val, COL_WHITE, col, 2)
 }
 
 func draw_board() {
-	tft_fill_round_rect(BOARD_X-4, BOARD_Y-4, TILE_PITCH*4+6, TILE_PITCH*4+6, 6, COL_FRAME)
-	tft_fill_rect(BOARD_X, BOARD_Y, TILE_PITCH*4-2, TILE_PITCH*4-2, COL_WELL)
+	tft_fill_round_rect(BOARD_X-4, BOARD_Y-4, TILE_PITCH*4+4, TILE_PITCH*4+4, 6, COL_FRAME)
+	tft_fill_rect(BOARD_X, BOARD_Y, TILE_PITCH*4-4, TILE_PITCH*4-4, COL_WELL)
 
-	for i := 0; i < 16; i = i + 1 {
-		r := i / 4
-		c := i % 4
-		px := BOARD_X + c*TILE_PITCH
-		py := BOARD_Y + r*TILE_PITCH
-		draw_single_tile_at(px, py, int(board[i]), i)
+	var i int
+	for i = 0; i < 16; i = i + 1 {
+		draw_single_tile_at(BOARD_X+(i%4)*TILE_PITCH, BOARD_Y+(i/4)*TILE_PITCH, int(board[i]), i)
 	}
 }
 
-// Compute Manhattan distance heuristic and count of tiles in home position
 func count_manhattan() int {
 	dist := 0
-	for i := 0; i < 16; i = i + 1 {
-		v := int(board[i])
+	var i int
+	var v int
+	var target int
+	for i = 0; i < 16; i = i + 1 {
+		v = int(board[i])
 		if v != 0 {
-			target := v - 1
-			r1 := i / 4
-			c1 := i % 4
-			r2 := target / 4
-			c2 := target % 4
-			dist = dist + abs(r1-r2) + abs(c1-c2)
+			target = v - 1
+			dist = dist + abs((i/4)-(target/4)) + abs((i%4)-(target%4))
 		}
 	}
 	return dist
@@ -118,7 +164,8 @@ func count_manhattan() int {
 
 func count_home() int {
 	h := 0
-	for i := 0; i < 15; i = i + 1 {
+	var i int
+	for i = 0; i < 15; i = i + 1 {
 		if int(board[i]) == i+1 {
 			h = h + 1
 		}
@@ -126,67 +173,75 @@ func count_home() int {
 	return h
 }
 
-// Animate sliding tile from src_idx into dst_idx (where dst_idx is currently blank)
-func slide_tile(src_idx int, dst_idx int) {
+// Slide adjacent tile at src_idx into blank at dst_idx
+func slide_tile(src_idx int, dst_idx int, anim_delay int, rec_hist int) {
 	val := int(board[src_idx])
-	sr := src_idx / 4
-	sc := src_idx % 4
-	dr := dst_idx / 4
-	dc := dst_idx % 4
+	sx := BOARD_X + (src_idx%4)*TILE_PITCH
+	sy := BOARD_Y + (src_idx/4)*TILE_PITCH
+	dx := BOARD_X + (dst_idx%4)*TILE_PITCH
+	dy := BOARD_Y + (dst_idx/4)*TILE_PITCH
 
-	sx := BOARD_X + sc*TILE_PITCH
-	sy := BOARD_Y + sr*TILE_PITCH
-	dx := BOARD_X + dc*TILE_PITCH
-	dy := BOARD_Y + dr*TILE_PITCH
+	bx := sx
+	if dx < bx {
+		bx = dx
+	}
+	by := sy
+	if dy < by {
+		by = dy
+	}
+	bw := TILE_SZ + abs(dx-sx)
+	bh := TILE_SZ + abs(dy-sy)
 
-	// 2 intermediate animation frames before final placement
-	for step := 1; step <= 2; step = step + 1 {
-		tft_fill_rect(sx, sy, TILE_SZ, TILE_SZ, COL_WELL)
-		tft_fill_rect(dx, dy, TILE_SZ, TILE_SZ, COL_WELL)
-		mx := sx + ((dx-sx)*step)/3
-		my := sy + ((dy-sy)*step)/3
-		draw_single_tile_at(mx, my, val, dst_idx)
-		os_delay_ms(18)
+	if anim_delay > 0 {
+		var step int
+		for step = 1; step <= 2; step = step + 1 {
+			tft_fill_rect(bx, by, bw, bh, COL_WELL)
+			draw_single_tile_at(sx+((dx-sx)*step)/3, sy+((dy-sy)*step)/3, val, dst_idx)
+			os_delay_ms(anim_delay)
+		}
 	}
 
+	if rec_hist != 0 {
+		record_history_step(dst_idx, src_idx)
+	}
 	board[dst_idx] = byte(val)
 	board[src_idx] = 0
 	blank_pos = src_idx
 
-	tft_fill_rect(sx, sy, TILE_SZ, TILE_SZ, COL_WELL)
+	tft_fill_rect(bx, by, bw, bh, COL_WELL)
 	draw_single_tile_at(dx, dy, val, dst_idx)
 	move_count = move_count + 1
 }
 
-// Choose a valid random neighbor of blank_pos (excluding prev_blank)
 func pick_scramble_neighbor() int {
 	r := blank_pos / 4
 	c := blank_pos % 4
 	var cand [4]int
 	n := 0
+	var p int
 	if r > 0 {
-		p := (r-1)*4 + c
+		p = (r-1)*4 + c
 		if p != prev_blank {
 			cand[n] = p
 			n = n + 1
 		}
 	}
 	if r < 3 {
-		p := (r+1)*4 + c
+		p = (r+1)*4 + c
 		if p != prev_blank {
 			cand[n] = p
 			n = n + 1
 		}
 	}
 	if c > 0 {
-		p := r*4 + (c - 1)
+		p = r*4 + (c - 1)
 		if p != prev_blank {
 			cand[n] = p
 			n = n + 1
 		}
 	}
 	if c < 3 {
-		p := r*4 + (c + 1)
+		p = r*4 + (c + 1)
 		if p != prev_blank {
 			cand[n] = p
 			n = n + 1
@@ -195,60 +250,334 @@ func pick_scramble_neighbor() int {
 	return cand[rand_next()%n]
 }
 
-func draw_side_panel() {
-	px := 212
-	py := 34
-	tft_fill_round_rect(px, py, 102, 192, 5, COL_DARK)
-	tft_draw_round_rect(px, py, 102, 192, 5, COL_GRAY)
+// 9-stage exact BFS solver over (pos(t1), pos(t2), blank) in 4096 states
+func find_tile_in_sim(simAddr int, val int) int {
+	var i int
+	for i = 0; i < 16; i = i + 1 {
+		if peek1(simAddr+i) == val {
+			return i
+		}
+	}
+	return 0
+}
 
-	tft_draw_string(px+8, py+10, "PHASE:", COL_GRAY, COL_DARK, 1)
-	if phase == 0 {
-		tft_draw_string(px+8, py+22, "SOLVED!    ", COL_GREEN, COL_DARK, 1)
-	} else if phase == 1 {
-		tft_draw_string(px+8, py+22, "SCRAMBLING ", COL_YELLOW, COL_DARK, 1)
-	} else if phase == 2 {
-		tft_draw_string(px+8, py+22, "SCRAMBLED  ", COL_ORANGE, COL_DARK, 1)
-	} else {
-		tft_draw_string(px+8, py+22, "AI SOLVING ", COL_CYAN, COL_DARK, 1)
+func bfs_solve_stage(simAddr int, t1 int, t2 int, lock_mask int, need_blank15 int, outLen int) int {
+	var stage_rev [64]byte
+	var neigh [4]int
+	p1 := find_tile_in_sim(simAddr, t1)
+	p2 := find_tile_in_sim(simAddr, t2)
+	bl := find_tile_in_sim(simAddr, 0)
+	start := (p1 << 8) | (p2 << 4) | bl
+
+	memset(int(&bfs_vis[0]), 0, 4096)
+	bfs_vis[start] = 1
+	bfs_queue[0] = uint16(start)
+	qHead := 0
+	qTail := 1
+	goalSt := -1
+
+	var st int
+	var cp1 int
+	var cp2 int
+	var cbl int
+	var r int
+	var c int
+	var nn int
+	var k int
+	var nb int
+	var np1 int
+	var np2 int
+	var nst int
+
+	for qHead < qTail {
+		st = int(bfs_queue[qHead])
+		qHead = qHead + 1
+		cp1 = (st >> 8) & 15
+		cp2 = (st >> 4) & 15
+		cbl = st & 15
+		if cp1 == t1-1 && cp2 == t2-1 && (need_blank15 == 0 || cbl == 15) {
+			goalSt = st
+			break
+		}
+		r = cbl / 4
+		c = cbl % 4
+		nn = 0
+		if r > 0 {
+			neigh[nn] = cbl - 4
+			nn = nn + 1
+		}
+		if r < 3 {
+			neigh[nn] = cbl + 4
+			nn = nn + 1
+		}
+		if c > 0 {
+			neigh[nn] = cbl - 1
+			nn = nn + 1
+		}
+		if c < 3 {
+			neigh[nn] = cbl + 1
+			nn = nn + 1
+		}
+		for k = 0; k < nn; k = k + 1 {
+			nb = neigh[k]
+			if ((lock_mask >> uint(nb)) & 1) != 0 {
+				continue
+			}
+			np1 = cp1
+			if nb == cp1 {
+				np1 = cbl
+			}
+			np2 = cp2
+			if nb == cp2 {
+				np2 = cbl
+			}
+			nst = (np1 << 8) | (np2 << 4) | nb
+			if bfs_vis[nst] == 0 {
+				bfs_vis[nst] = 1
+				bfs_parent[nst] = uint16(st)
+				bfs_move[nst] = byte(nb)
+				bfs_queue[qTail] = uint16(nst)
+				qTail = qTail + 1
+			}
+		}
 	}
 
-	tft_draw_string(px+8, py+46, "MOVES:", COL_GRAY, COL_DARK, 1)
-	tft_fill_rect(px+8, py+58, 70, 16, COL_DARK)
-	tft_draw_int(px+8, py+58, move_count, COL_WHITE, COL_DARK, 2)
+	if goalSt < 0 {
+		return outLen
+	}
+	revCnt := 0
+	st = goalSt
+	for st != start && revCnt < 64 {
+		stage_rev[revCnt] = bfs_move[st]
+		revCnt = revCnt + 1
+		st = int(bfs_parent[st])
+	}
+	for revCnt > 0 {
+		revCnt = revCnt - 1
+		nb = int(stage_rev[revCnt])
+		cbl = find_tile_in_sim(simAddr, 0)
+		poke1(simAddr+cbl, peek1(simAddr+nb))
+		poke1(simAddr+nb, 0)
+		if outLen < 256 {
+			solve_path[outLen] = byte(nb)
+			outLen = outLen + 1
+		}
+	}
+	return outLen
+}
 
-	manh := count_manhattan()
-	tft_draw_string(px+8, py+86, "MANHATTAN:", COL_GRAY, COL_DARK, 1)
-	tft_fill_rect(px+8, py+98, 70, 16, COL_DARK)
-	tft_draw_int(px+8, py+98, manh, COL_YELLOW, COL_DARK, 2)
+func compute_solve_path() {
+	var sim [16]byte
+	var i int
+	for i = 0; i < 16; i = i + 1 {
+		sim[i] = board[i]
+	}
+
+	n := 0
+	n = bfs_solve_stage(int(&sim[0]), 1, 1, 0, 0, n)
+	n = bfs_solve_stage(int(&sim[0]), 2, 2, 0x0001, 0, n)
+	n = bfs_solve_stage(int(&sim[0]), 3, 4, 0x0003, 0, n)
+	n = bfs_solve_stage(int(&sim[0]), 5, 5, 0x000F, 0, n)
+	n = bfs_solve_stage(int(&sim[0]), 6, 6, 0x001F, 0, n)
+	n = bfs_solve_stage(int(&sim[0]), 7, 8, 0x003F, 0, n)
+	n = bfs_solve_stage(int(&sim[0]), 9, 13, 0x00FF, 0, n)
+	n = bfs_solve_stage(int(&sim[0]), 10, 14, 0x11FF, 0, n)
+	n = bfs_solve_stage(int(&sim[0]), 11, 12, 0x33FF, 1, n)
+
+	// If peephole-simplified move history is valid and strictly shorter than BFS, use it!
+	if hist_valid != 0 && hist_len > 0 && hist_len < n {
+		for i = 0; i < hist_len; i = i + 1 {
+			solve_path[i] = history[hist_len-1-i]
+		}
+		n = hist_len
+	}
+	solve_len = n
+	solve_idx = 0
+}
+
+func draw_buttons() {
+	scramBg := COL_BTN_SCRAM
+	scramBorder := COL_ORANGE
+	if phase == PHASE_SCRAMBLING {
+		scramBg = COL_ORANGE
+		scramBorder = COL_WHITE
+	}
+	tft_fill_round_rect(PANEL_X, BTN_SCRAM_Y, PANEL_W, BTN_H, 5, scramBg)
+	tft_draw_round_rect(PANEL_X, BTN_SCRAM_Y, PANEL_W, BTN_H, 5, scramBorder)
+
+	solveBg := COL_BTN_SOLVE
+	solveBorder := COL_CYAN
+	if phase == PHASE_SOLVING {
+		solveBg = 0x0550
+		solveBorder = COL_WHITE
+	}
+	tft_fill_round_rect(PANEL_X, BTN_SOLVE_Y, PANEL_W, BTN_H, 5, solveBg)
+	tft_draw_round_rect(PANEL_X, BTN_SOLVE_Y, PANEL_W, BTN_H, 5, solveBorder)
+
+	tft_set_text_datum(MC_DATUM)
+	tft_set_text_color(COL_WHITE, scramBg)
+	tft_draw_string("Scramble", PANEL_X+PANEL_W/2, BTN_SCRAM_Y+BTN_H/2, 2)
+	tft_set_text_color(COL_WHITE, solveBg)
+	tft_draw_string("Solve", PANEL_X+PANEL_W/2, BTN_SOLVE_Y+BTN_H/2, 2)
+	tft_set_text_datum(TL_DATUM)
+}
+
+func draw_side_panel() {
+	tft_fill_round_rect(PANEL_X, PANEL_Y, PANEL_W, 110, 5, COL_DARK)
+	tft_draw_round_rect(PANEL_X, PANEL_Y, PANEL_W, 110, 5, COL_GRAY)
 
 	home := count_home()
-	tft_draw_string(px+8, py+126, "HOME TILES:", COL_GRAY, COL_DARK, 1)
-	tft_fill_rect(px+8, py+138, 80, 16, COL_DARK)
-	tft_draw_int(px+8, py+138, home, COL_GREEN, COL_DARK, 2)
-	tft_draw_string(px+40, py+144, "/15", COL_GRAY, COL_DARK, 1)
+	manh := count_manhattan()
 
-	tft_draw_string(px+8, py+168, "DEPTH:", COL_GRAY, COL_DARK, 1)
-	tft_fill_rect(px+50, py+168, 40, 10, COL_DARK)
-	tft_draw_int(px+50, py+168, hist_len, COL_CYAN, COL_DARK, 1)
+	if phase == PHASE_SCRAMBLING {
+		tft_draw_string(PANEL_X+8, PANEL_Y+8, "SCRAMBLING ", COL_YELLOW, COL_DARK, 1)
+	} else if phase == PHASE_SOLVING {
+		tft_draw_string(PANEL_X+8, PANEL_Y+8, "SOLVING... ", COL_CYAN, COL_DARK, 1)
+	} else if home == 15 {
+		tft_draw_string(PANEL_X+8, PANEL_Y+8, "SOLVED!    ", COL_GREEN, COL_DARK, 1)
+	} else {
+		tft_draw_string(PANEL_X+8, PANEL_Y+8, "YOUR TURN  ", COL_ORANGE, COL_DARK, 1)
+	}
+
+	tft_draw_string(PANEL_X+8, PANEL_Y+26, "MOVES:", COL_GRAY, COL_DARK, 1)
+	tft_fill_rect(PANEL_X+8, PANEL_Y+38, 84, 16, COL_DARK)
+	tft_draw_int(PANEL_X+8, PANEL_Y+38, move_count, COL_WHITE, COL_DARK, 2)
+
+	tft_draw_string(PANEL_X+8, PANEL_Y+62, "HOME:", COL_GRAY, COL_DARK, 1)
+	tft_fill_rect(PANEL_X+44, PANEL_Y+62, 52, 10, COL_DARK)
+	tft_draw_int(PANEL_X+44, PANEL_Y+62, home, COL_GREEN, COL_DARK, 1)
+	tft_draw_string(PANEL_X+60, PANEL_Y+62, "/15", COL_GRAY, COL_DARK, 1)
+
+	tft_draw_string(PANEL_X+8, PANEL_Y+82, "DIST:", COL_GRAY, COL_DARK, 1)
+	tft_fill_rect(PANEL_X+44, PANEL_Y+82, 52, 10, COL_DARK)
+	tft_draw_int(PANEL_X+44, PANEL_Y+82, manh, COL_YELLOW, COL_DARK, 1)
+
+	draw_buttons()
 }
 
 func draw_header(rem_sec int) {
 	tft_fill_rect(0, 0, 320, 24, COL_BAR)
 	DrawExitWedge()
 
-	tft_draw_string(70, 8, "15-PUZZLE AUTONOMOUS DEMO", COL_YELLOW, COL_BAR, 1)
-
-	tft_fill_rect(280, 6, 36, 12, COL_BAR)
-	tft_draw_int(284, 8, rem_sec, COL_CYAN, COL_BAR, 1)
-	tft_draw_string(304, 8, "s", COL_CYAN, COL_BAR, 1)
+	if is_demo != 0 {
+		tft_draw_string(68, 8, "15-PUZZLE (DEMO MODE)", COL_YELLOW, COL_BAR, 1)
+		if rem_sec >= 0 {
+			tft_fill_rect(276, 6, 40, 12, COL_BAR)
+			tft_draw_int(280, 8, rem_sec, COL_CYAN, COL_BAR, 1)
+			tft_draw_string(304, 8, "s", COL_CYAN, COL_BAR, 1)
+		}
+	} else {
+		tft_draw_string(24, 8, "15-PUZZLE  -  TAP TILE OR ROW/COL TO SLIDE", COL_YELLOW, COL_BAR, 1)
+	}
 }
 
-func check_exit() {
-	_, _, _ = os_read_touch()
-	if os_serial_available() > 0 {
-		ch := os_serial_read()
-		if ch == 'q' || ch == 'Q' || ch == 3 {
-			os_exit(0)
+func start_scramble(steps int, now int) {
+	phase = PHASE_SCRAMBLING
+	scramble_rem = steps
+	prev_blank = -1
+	next_action_ms = now
+	draw_side_panel()
+}
+
+func start_solve(now int) {
+	if count_home() == 15 {
+		phase = PHASE_IDLE
+		draw_side_panel()
+		return
+	}
+	compute_solve_path()
+	if solve_len <= 0 {
+		phase = PHASE_IDLE
+		draw_side_panel()
+		return
+	}
+	phase = PHASE_SOLVING
+	next_action_ms = now
+	draw_side_panel()
+}
+
+// Slide clicked tile (and any tiles in between along the same row or column)
+// one step towards/into the hole!
+func handle_board_tap(tx int, ty int) {
+	if tx < BOARD_X || ty < BOARD_Y {
+		return
+	}
+	tc := (tx - BOARD_X) / TILE_PITCH
+	tr := (ty - BOARD_Y) / TILE_PITCH
+	if tc < 0 || tc >= 4 || tr < 0 || tr >= 4 {
+		return
+	}
+	// Ignore taps in the 4px gutter outside the 44x44 tile if out of bounds
+	if (tx-BOARD_X)%TILE_PITCH >= TILE_SZ+2 || (ty-BOARD_Y)%TILE_PITCH >= TILE_SZ+2 {
+		return
+	}
+
+	br := blank_pos / 4
+	bc := blank_pos % 4
+	if tr == br && tc == bc {
+		return
+	}
+
+	var step int
+	var c int
+	var r int
+	if tr == br {
+		phase = PHASE_IDLE
+		step = 1
+		if tc < bc {
+			step = -1
+		}
+		c = bc
+		for c != tc {
+			c = c + step
+			slide_tile(br*4+c, blank_pos, 14, 1)
+		}
+		draw_side_panel()
+	} else if tc == bc {
+		phase = PHASE_IDLE
+		step = 1
+		if tr < br {
+			step = -1
+		}
+		r = br
+		for r != tr {
+			r = r + step
+			slide_tile(r*4+bc, blank_pos, 14, 1)
+		}
+		draw_side_panel()
+	}
+}
+
+func handle_user_click(tx int, ty int, now int) {
+	if tx >= PANEL_X && tx < PANEL_X+PANEL_W {
+		if ty >= BTN_SCRAM_Y && ty < BTN_SCRAM_Y+BTN_H {
+			start_scramble(30, now)
+			return
+		}
+		if ty >= BTN_SOLVE_Y && ty < BTN_SOLVE_Y+BTN_H {
+			start_solve(now)
+			return
+		}
+	}
+	handle_board_tap(tx, ty)
+}
+
+func parse_demo_arg() {
+	var argBuf [24]byte
+	is_demo = 0
+	demo_duration_ms = 45000
+	n := os_get_app_arg(&argBuf[0], 23)
+	if n > 0 && (argBuf[0] == 'd' || argBuf[0] == 'D') {
+		is_demo = 1
+		sec := 0
+		var i int
+		for i = 0; i < n; i = i + 1 {
+			if argBuf[i] >= '0' && argBuf[i] <= '9' {
+				sec = sec*10 + int(argBuf[i]-'0')
+			}
+		}
+		if sec >= 5 {
+			demo_duration_ms = sec * 1000
 		}
 	}
 }
@@ -259,79 +588,131 @@ func main() {
 		rng_state = 9876543
 	}
 
+	parse_demo_arg()
 	tft_fill_rect(0, 0, 320, 240, COL_BG)
 	init_solved()
 
 	start_ms = os_millis()
 	last_sec = -1
-	phase = 0
-	next_action_ms = start_ms + 2200
+	phase = PHASE_IDLE
 
-	draw_header(45)
+	if is_demo != 0 {
+		next_action_ms = start_ms + 1400
+		draw_header(demo_duration_ms / 1000)
+	} else {
+		draw_header(-1)
+	}
 	draw_board()
 	draw_side_panel()
 
 	for {
 		now := os_millis()
-		elapsed := now - start_ms
-		if elapsed >= DEMO_DURATION_MS {
-			os_exit(0)
+
+		if os_serial_available() > 0 {
+			ch := os_serial_read()
+			if ch == 'q' || ch == 'Q' || ch == 3 {
+				os_exit(0)
+			}
 		}
 
-		rem_sec := (DEMO_DURATION_MS - elapsed + 999) / 1000
-		if rem_sec != last_sec {
-			last_sec = rem_sec
-			draw_header(rem_sec)
+		clicked, tx, ty := os_read_click()
+		if clicked {
+			if is_demo != 0 {
+				os_exit(0)
+			}
+			handle_user_click(tx, ty, now)
 		}
 
-		check_exit()
+		if is_demo != 0 {
+			elapsed := now - start_ms
+			if elapsed >= demo_duration_ms {
+				os_exit(0)
+			}
+			rem_sec := (demo_duration_ms - elapsed + 999) / 1000
+			if rem_sec != last_sec {
+				last_sec = rem_sec
+				draw_header(rem_sec)
+			}
 
-		if now >= next_action_ms {
-			if phase == 0 {
-				// Start scrambling
-				phase = 1
-				hist_len = 0
-				prev_blank = -1
-				draw_side_panel()
-				next_action_ms = now + 200
-			} else if phase == 1 {
-				// Scramble step (up to 28 moves)
-				history[hist_len] = byte(blank_pos)
-				hist_len = hist_len + 1
-				old_blank := blank_pos
-				nxt := pick_scramble_neighbor()
-				slide_tile(nxt, old_blank)
-				prev_blank = old_blank
-				draw_side_panel()
-
-				if hist_len >= 28 {
-					phase = 2
-					draw_side_panel()
-					next_action_ms = now + 1500
-				} else {
-					next_action_ms = now + 240
+			if now >= next_action_ms {
+				if phase == PHASE_IDLE {
+					start_scramble(28, now+120)
+				} else if phase == PHASE_SCRAMBLING {
+					old_b := blank_pos
+					nxt := pick_scramble_neighbor()
+					slide_tile(nxt, old_b, 16, 1)
+					prev_blank = old_b
+					scramble_rem = scramble_rem - 1
+					if scramble_rem <= 0 {
+						phase = PHASE_HOLD
+						draw_side_panel()
+						next_action_ms = now + 1200
+					} else {
+						draw_side_panel()
+						next_action_ms = now + 180
+					}
+				} else if phase == PHASE_HOLD {
+					start_solve(now + 160)
+				} else if phase == PHASE_SOLVING {
+					if solve_idx < solve_len {
+						nxt_b := int(solve_path[solve_idx])
+						solve_idx = solve_idx + 1
+						slide_tile(nxt_b, blank_pos, 16, 0)
+						if solve_idx >= solve_len {
+							hist_len = 0
+							hist_valid = 1
+							phase = PHASE_IDLE
+							draw_side_panel()
+							next_action_ms = now + 1600
+						} else {
+							draw_side_panel()
+							next_action_ms = now + 200
+						}
+					} else {
+						phase = PHASE_IDLE
+						draw_side_panel()
+						next_action_ms = now + 1600
+					}
 				}
-			} else if phase == 2 {
-				// Switch to solving
-				phase = 3
-				draw_side_panel()
-				next_action_ms = now + 240
-			} else if phase == 3 {
-				// Undo recorded scramble path to solve
-				if hist_len > 0 {
-					hist_len = hist_len - 1
-					target_blank := int(history[hist_len])
-					slide_tile(target_blank, blank_pos)
+			}
+		} else {
+			// Interactive mode: step active [Scramble] or [Solve] animation if running
+			if phase == PHASE_SCRAMBLING && now >= next_action_ms {
+				if scramble_rem > 0 {
+					old_b := blank_pos
+					nxt := pick_scramble_neighbor()
+					slide_tile(nxt, old_b, 10, 1)
+					prev_blank = old_b
+					scramble_rem = scramble_rem - 1
+					if scramble_rem <= 0 {
+						phase = PHASE_IDLE
+						move_count = 0
+					}
 					draw_side_panel()
-					next_action_ms = now + 260
+					next_action_ms = os_millis() + 45
 				} else {
-					phase = 0
+					phase = PHASE_IDLE
 					draw_side_panel()
-					next_action_ms = now + 2200
+				}
+			} else if phase == PHASE_SOLVING && now >= next_action_ms {
+				if solve_idx < solve_len {
+					nxt_b := int(solve_path[solve_idx])
+					solve_idx = solve_idx + 1
+					slide_tile(nxt_b, blank_pos, 12, 0)
+					if solve_idx >= solve_len {
+						hist_len = 0
+						hist_valid = 1
+						phase = PHASE_IDLE
+					}
+					draw_side_panel()
+					next_action_ms = os_millis() + 85
+				} else {
+					phase = PHASE_IDLE
+					draw_side_panel()
 				}
 			}
 		}
 
-		os_delay_ms(15)
+		os_delay_ms(12)
 	}
 }
