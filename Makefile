@@ -98,6 +98,7 @@ apps: lakat
 	$(LAKAT) compile -req $(REQ) -title "ambient" -o build/apps/ambient.lapp apps/ambient/ambient.lgolf
 	$(LAKAT) compile -req $(REQ) -title "shell" -o build/apps/shell.lapp apps/shell/shell.lgolf
 	$(LAKAT) compile -req $(REQ) -title "doc" -o build/apps/doc.lapp apps/doc/doc.lgolf
+	$(LAKAT) compile -req $(REQ) -title "World Sun Clock" -o build/apps/sunclock.lapp apps/sunclock/sunclock.lgolf
 	$(LAKAT) compile -req $(REQ) -title "Color Bars" -o build/subapps/colorbars.sapp subapps/colorbars/colorbars.lgolf
 	$(LAKAT) compile -req $(REQ) -title "Green Rain" -o build/subapps/green-rain.sapp subapps/green-rain/green-rain.lgolf
 	$(LAKAT) compile -req $(REQ) -title "Clock" -o build/subapps/clock.sapp subapps/clock/clock.lgolf
