@@ -381,7 +381,7 @@ static inline int8_t evalBuiltinWave(uint8_t waveType, uint8_t phase8) {
   }
 }
 
-static void IRAM_ATTR audioSampleIsr(void* arg) {
+static void IRAM_ATTR __attribute__((noinline)) audioSampleIsr(void* arg) {
   (void)arg;
   TIMERG0.int_clr_timers.t1_int_clr = 1;
   TIMERG0.hw_timer[1].config.tx_alarm_en = 1;
@@ -960,7 +960,7 @@ static const LakatosApi gLakatosApi = {
 //   - DROM: 0x3F700000 (read-only data & header)
 //   - IROM: 0x40300000 (executable instructions)
 // ---------------------------------------------------------------------------
-static void IRAM_ATTR mapAppFlashMmu(uint32_t flashOffset, uint32_t mapBytes) {
+static void IRAM_ATTR __attribute__((noinline)) mapAppFlashMmu(uint32_t flashOffset, uint32_t mapBytes) {
   uint32_t maxPages = LAKATOS_APP_FLASH_MAX_SIZE >> 16;
   uint32_t numPages = (mapBytes + 0xFFFFu) >> 16;
   if (numPages == 0) numPages = 1;
