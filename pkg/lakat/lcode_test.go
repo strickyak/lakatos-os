@@ -1953,6 +1953,107 @@ func TestSunClockApp(t *testing.T) {
 	}
 }
 
+func TestSynthAppAndAudioQueue(t *testing.T) {
+	srcBytes, err := os.ReadFile("../../apps/synth/synth.lgolf")
+	if err != nil {
+		t.Fatalf("ReadFile(synth.lgolf): %v", err)
+	}
+	lapp, asmText, err := CompileToLapp("synth", string(srcBytes))
+	if err != nil {
+		t.Fatalf("CompileToLapp(synth.lgolf): %v\nASM:\n%s", err, asmText)
+	}
+	if len(lapp) > 32768 {
+		t.Fatalf("expected synth.lapp <= 32768 B zero-copy arena threshold, got %d B", len(lapp))
+	}
+
+	vm, err := NewVM(lapp)
+	if err != nil {
+		t.Fatalf("NewVM(synth): %v", err)
+	}
+	vm.MaxInstructions = 12000000
+
+	// Interactive patch test:
+	// 1. Tap Gate 1 (40, 60) -> select SIN (120, 173) -> FROM on G1.F (30, 118)
+	// 2. Tap Gate 3 (200, 60) -> TO on G3.A (80, 118) -> select VCF (200, 191)
+	// 3. Tap Gate 2 via '<' (103, 11) -> select RAMP (275, 173) -> FROM on G2.F (30, 118)
+	// 4. Tap Gate 3 (200, 60) -> select pin A (40, 42) -> TO (80, 118) (ties G1.F & G2.F outputs together -> averaged!)
+	// 5. Select pin B (40, 80) -> tap [100%] rail (240, 118)
+	// 6. Select pin F (260, 42) -> tap [LISTEN] (140, 118) -> drag/set K slider (180, 150)
+	// 7. Return to 12-gate board (< BOARD at 55, 11) -> exit via NW wedge (2, 2)
+	vm.TouchQueue = append(vm.TouchQueue,
+		TouchEvent{Touched: true, X: 40, Y: 60},
+		TouchEvent{Touched: false},
+		TouchEvent{Touched: true, X: 120, Y: 173},
+		TouchEvent{Touched: false},
+		TouchEvent{Touched: true, X: 30, Y: 118},
+		TouchEvent{Touched: false},
+		TouchEvent{Touched: true, X: 200, Y: 60},
+		TouchEvent{Touched: false},
+		TouchEvent{Touched: true, X: 80, Y: 118},
+		TouchEvent{Touched: false},
+		TouchEvent{Touched: true, X: 200, Y: 191},
+		TouchEvent{Touched: false},
+		TouchEvent{Touched: true, X: 103, Y: 11},
+		TouchEvent{Touched: false},
+		TouchEvent{Touched: true, X: 275, Y: 173},
+		TouchEvent{Touched: false},
+		TouchEvent{Touched: true, X: 30, Y: 118},
+		TouchEvent{Touched: false},
+		TouchEvent{Touched: true, X: 200, Y: 60},
+		TouchEvent{Touched: false},
+		TouchEvent{Touched: true, X: 40, Y: 42},
+		TouchEvent{Touched: false},
+		TouchEvent{Touched: true, X: 80, Y: 118},
+		TouchEvent{Touched: false},
+		TouchEvent{Touched: true, X: 40, Y: 80},
+		TouchEvent{Touched: false},
+		TouchEvent{Touched: true, X: 240, Y: 118},
+		TouchEvent{Touched: false},
+		TouchEvent{Touched: true, X: 260, Y: 42},
+		TouchEvent{Touched: false},
+		TouchEvent{Touched: true, X: 140, Y: 118},
+		TouchEvent{Touched: false},
+		TouchEvent{Touched: true, X: 180, Y: 150},
+		TouchEvent{Touched: false},
+		TouchEvent{Touched: true, X: 55, Y: 11},
+		TouchEvent{Touched: false},
+		TouchEvent{Touched: true, X: 2, Y: 2},
+	)
+
+	if _, err := vm.Run(); err != nil {
+		t.Fatalf("VM Run(synth): %v", err)
+	}
+	if vm.Running {
+		t.Fatalf("synth app did not exit cleanly")
+	}
+	if !vm.AudioQueueActive || vm.AudioQueueRate != 16000 {
+		t.Fatalf("expected 16000 Hz active audio queue, got active=%v rate=%d", vm.AudioQueueActive, vm.AudioQueueRate)
+	}
+	if len(vm.AudioQueueSamples) < 1024 {
+		t.Fatalf("expected >= 1024 uint16 samples written to audio queue, got %d", len(vm.AudioQueueSamples))
+	}
+
+	// Verify initial lazy unpatched samples sit at 50% midpoint (32768), and later
+	// patched samples after [LISTEN] oscillate dynamically above and below midpoint!
+	if vm.AudioQueueSamples[0] != 32768 {
+		t.Fatalf("expected initial unpatched voltage 32768 (50%%), got %d", vm.AudioQueueSamples[0])
+	}
+	minV := uint16(65535)
+	maxV := uint16(0)
+	tail := vm.AudioQueueSamples[len(vm.AudioQueueSamples)-1024:]
+	for _, s := range tail {
+		if s < minV {
+			minV = s
+		}
+		if s > maxV {
+			maxV = s
+		}
+	}
+	if maxV <= 34000 || minV >= 31500 || (maxV-minV) < 8000 {
+		t.Fatalf("expected active VCF-filtered averaged waveform swing in tail, got min=%d max=%d", minV, maxV)
+	}
+}
+
 
 
 

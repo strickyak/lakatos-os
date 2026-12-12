@@ -254,8 +254,12 @@ GOWORK=off go build -o build/lakat ./cmd/lakat
 | | `fs_rm(path string) int` | Deletes a file |
 | | `fs_du(path string) int` | Recursively computes disk usage in bytes |
 | **Audio Synth** | `audio_start()` | Starts the Core 0 16-voice `15,625 Hz` audio synthesizer on GPIO 26 and enables the speaker amplifier |
-| | `audio_stop()` | Stops the audio synthesizer and disables the speaker amplifier (also called automatically when the app exits) |
+| | `audio_stop()` | Stops the active audio engine (16-voice synth or voltage queue) and disables the speaker amplifier (also called automatically when the app exits) |
 | | `audio_set_voice(ch, waveType, stepFp16, vol, resetPos int)` | Sets channel `ch` (`0..15`) to play built-in waveform `waveType` (`WAVE_SINE`, `WAVE_SQUARE`, etc.) at `stepFp16 = round(freqHz * 256 * 65536 / 15625)` and volume `vol` (`0..64` normal, `>64` overmodulated); also supports 8-arg custom PCM `(ch, pcmAddr, len, loopStart, loopLen, stepFp16, vol, resetPos)` |
+| **Audio Queue** | `audio_queue_start(rateHz int) int` | Starts Core 0 direct `uint16` voltage-queue streaming (`4,000..32,000 Hz`, e.g. `16000`) driving 10-bit `39.06 kHz` LEDC PWM on GPIO 26 with a 4,096-sample ring buffer (`1` on success, mutually exclusive with `audio_start()`) |
+| | `audio_queue_space() int` | Returns the number of free `uint16` sample slots currently available in the 4,096-sample audio queue (`audio_queue_avail()` is an alias) |
+| | `audio_queue_write(samples []uint16) int` | Appends `uint16` voltage samples (`0..65535` mapped to `0..100%` 10-bit PWM duty) to the Core 0 queue and returns the number of samples written; also accepts `(bufAddr, count int)` |
+| | `synth_gate_block(stAddr, tabAddr, echoAddr, packedSlots, count int)` | Native 128-sample block evaluator for the 15 modular synthesizer gate types used by `apps/synth/synth.lgolf` |
 | **Native Chain** | `join_native(binName string, appArg string)` | Chains directly into a multi-head native binary (e.g. `"native.bin"`, `"piano"`) in `app_slot` |
 
 > [!WARNING]

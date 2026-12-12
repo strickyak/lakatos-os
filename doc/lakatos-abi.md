@@ -137,9 +137,9 @@ All Lakatos filesystem calls (`fs_ls`, `fs_stat`, `fs_read`, `fs_read_stream`, `
 
 ---
 
-## 6. Building the 6-Headed `native.bin` & `.lapp` Launcher Stubs
+## 6. Building the 8-Headed `native.bin` & `.lapp` Launcher Stubs
 
-All native C++ applications (`piano`, `modtrack`, `midiplay`, `radio`, `ham`, `smallertalk`) are linked into a single multi-head binary `build/apps/native.bin` (`~140 KB`, `17.8%` of `app_slot`) by [`tools/build_lapp.py`](../tools/build_lapp.py) and [`ld/lakatos_app.ld`](../ld/lakatos_app.ld), with [`apps/native_multi/dispatch.cpp`](../apps/native_multi/dispatch.cpp) dispatching `app_main(os)` based on `lakatos_app_arg()`:
+All native C++ applications (`piano`, `modtrack`, `midiplay`, `radio`, `ham`, `smallertalk`, `tersetalk`, `ambient`) are linked into a single multi-head binary `build/apps/native.bin` (`~186 KB` in the `192 KB` `app_slot` partition) by [`tools/build_lapp.py`](../tools/build_lapp.py) and [`ld/lakatos_app.ld`](../ld/lakatos_app.ld), delivering `app_main(os)` dispatch via `lakatos_app_arg()`:
 
 ```cpp
 #include "lakatos_api.h"

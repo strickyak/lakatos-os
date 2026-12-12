@@ -1,0 +1,2229 @@
+package main
+
+import "wedge"
+
+// ============================================================================
+// Lakatos 1960s Analog Modular Synthesizer (`apps/synth/synth.lgolf`)
+// Inspired by early 1960s patch-cord synthesizers & jerboa-attiny85-mod-synth:
+// - 12 Logic-Gate modules on the main patchbay, each with:
+//     * 2 left input pins:  A (upper-left), B (lower-left)
+//     * 1 right output pin: F (fast analog voltage 0..65535, 50% = 32768)
+//     * 1 bottom output pin: L (logic / gate / LED voltage 0 or 65535)
+//     * 1 internal slider:  K (knob control voltage 0..65535)
+// - Unpatched inputs float to 50% (32768); inputs can also tie to 0% or 100%.
+// - Cyclic feedback graphs are supported; tied outputs produce their average.
+// - Lazy backward reachability from [LISTEN] only evaluates active gates
+//   contributing to the speaker output, streaming uint16 voltage blocks to the
+//   16,000 Hz 10-bit hardware PWM audio queue.
+// ============================================================================
+
+const (
+	SCREEN_W = 320
+	SCREEN_H = 240
+
+	SAMPLE_RATE    = 16000
+	BLK_SIZE       = 128 // 8.0 ms block @ 16,000 Hz (125 blocks/sec)
+	AUDIO_CHUNK    = 256 // 2 x 128-sample blocks (16 ms @ 16,000 Hz)
+	TARGET_CUSHION = 2048
+	QUEUE_MAX_FREE = 4095
+
+	NUM_GATES = 12
+	NUM_PINS  = 48 // 12 * 4
+	MAX_WIRES = 48
+
+	PIN_A = 0
+	PIN_B = 1
+	PIN_F = 2
+	PIN_L = 3
+
+	RAIL_FLOAT = 0 // 50% (32768) when unpatched
+	RAIL_GND   = 1 // 0%  (0)
+	RAIL_VCC   = 2 // 100% (65535)
+
+	GT_NONE = 0
+	GT_SIN  = 1
+	GT_TRI  = 2
+	GT_RAMP = 3
+	GT_PULS = 4
+	GT_NOIS = 5
+	GT_VCF  = 6
+	GT_BPF  = 7
+	GT_VCA  = 8
+	GT_RING = 9
+	GT_ENV  = 10
+	GT_SLEW = 11
+	GT_HOLD = 12
+	GT_ECHO = 13
+	GT_SEQ  = 14
+	GT_MIX  = 15
+
+	VIEW_BOARD = 0
+	VIEW_ZOOM  = 1
+
+	MID_V = 32768
+	MAX_V = 65535
+
+	// RGB565 Analog Lab Palette
+	COL_BG        = 0x0861 // Deep oscilloscope charcoal-navy
+	COL_HDR       = 0x10E3 // Panel header slate
+	COL_PANEL     = 0x10A2 // Dark module card
+	COL_PANEL_ACT = 0x1924 // Active module card
+	COL_GRID      = 0x2965 // Subtle schematic grid
+	COL_UNDEF     = 0x5ACB // Dim grey for undefined gates
+	COL_TEXT      = 0xF7BE // Crisp warm white
+	COL_SUB       = 0x9CF3 // Muted label grey
+	COL_VCO       = 0x07FF // Cyan (oscillators / seq / noise)
+	COL_FILT      = 0x3FE6 // Phosphor green (VCF / BPF)
+	COL_AMP       = 0xFD20 // Warm orange (VCA / RING)
+	COL_MOD       = 0xF81F // Magenta (ENV / SLEW / HOLD / ECHO / MIX)
+	COL_SEL       = 0xFFE0 // Bright yellow selection / FROM
+	COL_SPK       = 0x07E0 // Bright green speaker / LISTEN
+	COL_LED_ON    = 0xF800 // Bright red Jerboa LED ON
+	COL_LED_DIM   = 0x3800 // Dark red LED OFF
+	COL_BTN       = 0x2124 // Action button fill
+	COL_BTN_HI    = 0x03EF // Highlighted action button
+	COL_DANGER    = 0x9000 // Cut / clear red
+)
+
+// Lookup Tables
+var sinTab [256]uint16
+var vcoTab [769]int // 15 octaves (0.244 Hz .. 8000 Hz) in 24-bit phase steps @ 16 kHz
+var vcfTab [256]int // Exponential cutoff f_q15 (180 .. 27600) for 2x Chamberlin SVF
+var jesuTab [72]uint16
+
+// 12-Gate Circuit State
+var gateType [12]int
+var gateK [12]int
+var gateOutF [12]int
+var gateOutL [12]int
+var gateSt [96]int   // 12 * 8 words: [type, k, flags, phase, s1, s2, outF, outL]
+var dspTables [6]int // [vcoAddr, sinAddr, vcfAddr, jesuAddr, waveAddr, rngState]
+var echoBuf [6144]byte // 12 * 512 BBD delay stages
+
+// Patch Wires & Rails
+var wireU [48]int
+var wireV [48]int
+var wireCount int
+var pinRail [48]int
+var pinHasWire [48]byte
+
+// Compiled Electrical Nets & Lazy Backward Evaluation Schedule
+var pinNet [48]int
+var netVal [48]int
+var netSlot [48]int
+var netDrvStart [48]int
+var netDrvCount [48]int
+var netDrvList [144]int // Encoded driver: >=0 is pinId (F or L), -1 is GND(0), -2 is VCC(65535)
+var numNets int
+
+var evalGates [12]int
+var evalType [12]int
+var evalFlags [12]int
+var evalPacked [12]int
+var evalNetF [12]int
+var evalFMode [12]int // 0=unused, 1=single driver (direct), 2=multi-driver average
+var evalNetL [12]int
+var evalLMode [12]int // 0=unused, 1=single driver (direct), 2=multi-driver average
+var nEvalGates int
+var evalNets [48]int
+var nEvalNets int
+var gateVisit [12]byte
+var netNeeded [48]byte
+
+// Compact 52-slot x 128-sample block buffers (6656 uint16s = 13,312 B):
+//   Slot 0       : constant 0%   GND   (0)
+//   Slot 1       : constant 50%  FLOAT (32768)
+//   Slot 2       : constant 100% VCC   (65535)
+//   Slots 3..26  : up to 24 dynamic gate-driven nets
+//   Slot 27      : discard sink for unneeded output pins
+//   Slots 28..39 : 12 gate F multi-driver scratch ((28 + g) << 7)
+//   Slots 40..51 : 12 gate L multi-driver scratch ((40 + g) << 7)
+var waveBuf [6656]uint16
+
+// Audio Streaming & Live Scope Buffers
+var audioBuf [256]uint16
+var scopeBuf [80]byte
+var scopeWrite int
+var rngState int
+var audioMuted int
+
+// UI State
+var viewMode int
+var zoomGate int
+var selPort int
+var fromPin int
+var listenPin int
+var menuOpen int
+var kDragging int
+var lastLiveMs int
+var prevLedState [12]byte
+var statusNote [32]byte
+var statusLen int
+var patchBuf [256]byte
+
+func clampV(v int) int {
+	if v < 0 {
+		return 0
+	}
+	if v > MAX_V {
+		return MAX_V
+	}
+	return v
+}
+
+func initTables() {
+	// Quarter-wave 64-entry high-precision sine table (0..32767)
+	var qsin [65]int
+	qsin[0] = 0
+	qsin[1] = 804
+	qsin[2] = 1608
+	qsin[3] = 2410
+	qsin[4] = 3212
+	qsin[5] = 4011
+	qsin[6] = 4808
+	qsin[7] = 5602
+	qsin[8] = 6393
+	qsin[9] = 7179
+	qsin[10] = 7962
+	qsin[11] = 8739
+	qsin[12] = 9512
+	qsin[13] = 10278
+	qsin[14] = 11039
+	qsin[15] = 11793
+	qsin[16] = 12539
+	qsin[17] = 13279
+	qsin[18] = 14010
+	qsin[19] = 14732
+	qsin[20] = 15446
+	qsin[21] = 16151
+	qsin[22] = 16846
+	qsin[23] = 17530
+	qsin[24] = 18204
+	qsin[25] = 18868
+	qsin[26] = 19519
+	qsin[27] = 20159
+	qsin[28] = 20787
+	qsin[29] = 21403
+	qsin[30] = 22005
+	qsin[31] = 22594
+	qsin[32] = 23170
+	qsin[33] = 23731
+	qsin[34] = 24279
+	qsin[35] = 24811
+	qsin[36] = 25329
+	qsin[37] = 25832
+	qsin[38] = 26319
+	qsin[39] = 26790
+	qsin[40] = 27245
+	qsin[41] = 27683
+	qsin[42] = 28105
+	qsin[43] = 28510
+	qsin[44] = 28898
+	qsin[45] = 29268
+	qsin[46] = 29621
+	qsin[47] = 29956
+	qsin[48] = 30273
+	qsin[49] = 30571
+	qsin[50] = 30852
+	qsin[51] = 31113
+	qsin[52] = 31356
+	qsin[53] = 31580
+	qsin[54] = 31785
+	qsin[55] = 31971
+	qsin[56] = 32137
+	qsin[57] = 32285
+	qsin[58] = 32412
+	qsin[59] = 32521
+	qsin[60] = 32609
+	qsin[61] = 32678
+	qsin[62] = 32728
+	qsin[63] = 32757
+	qsin[64] = 32767
+
+	for i := 0; i < 64; i++ {
+		sinTab[i] = uint16(MID_V + qsin[i])
+		sinTab[64+i] = uint16(MID_V + qsin[64-i])
+		sinTab[128+i] = uint16(MID_V - qsin[i])
+		sinTab[192+i] = uint16(MID_V - qsin[64-i])
+	}
+
+	// Build top 5-octave span vcoTab[512..768] (250 Hz .. 8000 Hz Nyquist @ 16 kHz, 24-bit phase):
+	var anchors [17]int
+	anchors[0] = 262144  // 250.00 Hz
+	anchors[1] = 325555  // 310.47 Hz
+	anchors[2] = 404308  // 385.58 Hz
+	anchors[3] = 502112  // 478.85 Hz
+	anchors[4] = 623575  // 594.69 Hz
+	anchors[5] = 774419  // 738.54 Hz
+	anchors[6] = 961756  // 917.20 Hz
+	anchors[7] = 1194409 // 1139.08 Hz
+	anchors[8] = 1483344 // 1414.63 Hz
+	anchors[9] = 1842173 // 1756.83 Hz
+	anchors[10] = 2287804
+	anchors[11] = 2841236
+	anchors[12] = 3528534
+	anchors[13] = 4382107
+	anchors[14] = 5442162
+	anchors[15] = 6758643
+	anchors[16] = 8388608 // 8000.00 Hz (Nyquist)
+
+	for seg := 0; seg < 16; seg++ {
+		v := anchors[seg]
+		for k := 0; k < 16; k++ {
+			vcoTab[512+seg*16+k] = v
+			v = v + ((v*893 + 32768) >> 16)
+		}
+	}
+	vcoTab[768] = 8388608
+
+	// Middle 5 octaves (7.8125 Hz .. 250 Hz) & Bottom 5 octaves (0.244 Hz .. 7.8125 Hz):
+	// Exact factor of 32 (>> 5) per 256-step 5V span!
+	for i := 256; i < 512; i++ {
+		d := (vcoTab[i+256] + 16) >> 5
+		if d < 1 {
+			d = 1
+		}
+		vcoTab[i] = d
+	}
+	for i := 0; i < 256; i++ {
+		d := (vcoTab[i+256] + 16) >> 5
+		if d < 1 {
+			d = 1
+		}
+		vcoTab[i] = d
+	}
+
+	// Exponential VCF cutoff table (cv = 0..255 -> f_q15 = 175 .. 27600, ~27 Hz .. 5.1 kHz @ 2x 16 kHz)
+	fv := 175 * 256
+	for i := 0; i < 256; i++ {
+		fq := fv >> 8
+		if fq > 27600 {
+			fq = 27600
+		}
+		vcfTab[i] = fq
+		fv = fv + ((fv * 1313) >> 16)
+	}
+
+	// J.S. Bach - Jesu, Joy of Man's Desiring (72 notes from Jerboa make-jesu-table.go)
+	// Semitone offsets above C: G=7, A=9, B=11, C2=12, D2=14, E2=16, Fs2=18, G2=19, D=2, E=4, Fs=6
+	var notes [72]byte
+	notes[0] = 7
+	notes[1] = 9
+	notes[2] = 11
+	notes[3] = 14
+	notes[4] = 12
+	notes[5] = 12
+	notes[6] = 16
+	notes[7] = 14
+	notes[8] = 14
+	notes[9] = 19
+	notes[10] = 18
+	notes[11] = 19
+	notes[12] = 14
+	notes[13] = 11
+	notes[14] = 7
+	notes[15] = 9
+	notes[16] = 11
+	notes[17] = 12
+	notes[18] = 14
+	notes[19] = 16
+	notes[20] = 14
+	notes[21] = 12
+	notes[22] = 11
+	notes[23] = 9
+	notes[24] = 11
+	notes[25] = 7
+	notes[26] = 6
+	notes[27] = 7
+	notes[28] = 9
+	notes[29] = 2
+	notes[30] = 6
+	notes[31] = 9
+	notes[32] = 12
+	notes[33] = 11
+	notes[34] = 9
+	notes[35] = 11
+	notes[36] = 7
+	notes[37] = 9
+	notes[38] = 11
+	notes[39] = 14
+	notes[40] = 12
+	notes[41] = 12
+	notes[42] = 16
+	notes[43] = 14
+	notes[44] = 14
+	notes[45] = 19
+	notes[46] = 18
+	notes[47] = 19
+	notes[48] = 14
+	notes[49] = 11
+	notes[50] = 7
+	notes[51] = 9
+	notes[52] = 11
+	notes[53] = 4
+	notes[54] = 14
+	notes[55] = 12
+	notes[56] = 11
+	notes[57] = 9
+	notes[58] = 7
+	notes[59] = 2
+	notes[60] = 7
+	notes[61] = 6
+	notes[62] = 7
+	notes[63] = 11
+	notes[64] = 14
+	notes[65] = 19
+	notes[66] = 14
+	notes[67] = 11
+	notes[68] = 7
+	notes[69] = 11
+	notes[70] = 14
+	notes[71] = 19
+
+	// 1V/octave across 5 octaves (60 semitones = 65536 units):
+	// Place base octave around 50% rail so patching SEQ.F -> VCO.A plays in concert register!
+	for i := 0; i < 72; i++ {
+		semi := int(notes[i]) + 24
+		v := (semi*65536 + 30) / 60
+		if v > MAX_V {
+			v = MAX_V
+		}
+		jesuTab[i] = uint16(v)
+	}
+
+	dspTables[0] = int(&vcoTab[0])
+	dspTables[1] = int(&sinTab[0])
+	dspTables[2] = int(&vcfTab[0])
+	dspTables[3] = int(&jesuTab[0])
+	dspTables[4] = int(&waveBuf[0])
+	dspTables[5] = rngState
+
+	for s := 0; s < BLK_SIZE; s++ {
+		waveBuf[0+s] = 0
+		waveBuf[128+s] = uint16(MID_V)
+		waveBuf[256+s] = uint16(MAX_V)
+	}
+}
+
+func setStatus(msg string) {
+	n := len(msg)
+	if n > 31 {
+		n = 31
+	}
+	for i := 0; i < n; i++ {
+		statusNote[i] = msg[i]
+	}
+	statusNote[n] = 0
+	statusLen = n
+}
+
+func resetGateRuntime(g int) {
+	sb := g << 3
+	gateSt[sb+3] = 0
+	gateSt[sb+4] = 0
+	gateSt[sb+5] = 0
+	gateSt[sb+6] = MID_V
+	gateSt[sb+7] = 0
+	gateOutF[g] = MID_V
+	gateOutL[g] = 0
+	if gateType[g] == GT_SLEW || gateType[g] == GT_HOLD || gateType[g] == GT_NOIS {
+		gateSt[sb+4] = MID_V
+	}
+	fBase := (28 + g) << 7
+	lBase := (40 + g) << 7
+	for s := 0; s < BLK_SIZE; s++ {
+		waveBuf[fBase+s] = uint16(MID_V)
+		waveBuf[lBase+s] = 0
+	}
+	base := g * 512
+	for i := 0; i < 512; i++ {
+		echoBuf[base+i] = 128
+	}
+}
+
+func clearAllPatch() {
+	for g := 0; g < NUM_GATES; g++ {
+		gateType[g] = GT_NONE
+		gateK[g] = MID_V
+		resetGateRuntime(g)
+	}
+	for p := 0; p < NUM_PINS; p++ {
+		pinRail[p] = RAIL_FLOAT
+		pinHasWire[p] = 0
+	}
+	wireCount = 0
+	fromPin = -1
+	listenPin = -1
+	rebuildNets()
+	setStatus("")
+}
+
+// ============================================================================
+// Electrical Net Extraction, Averaging & Lazy Backward Reachability
+// ============================================================================
+
+func dfsOrderGate(g int) {
+	gateVisit[g] = 1 // visiting
+	netA := pinNet[g*4+PIN_A]
+	netB := pinNet[g*4+PIN_B]
+
+	// Visit upstream gates driving pin A's net
+	sA := netDrvStart[netA]
+	cA := netDrvCount[netA]
+	for i := 0; i < cA; i++ {
+		drv := netDrvList[sA+i]
+		if drv >= 0 {
+			ug := drv >> 2
+			if gateNeededForDFS(ug) != 0 && gateVisit[ug] == 0 {
+				dfsOrderGate(ug)
+			}
+		}
+	}
+
+	// Visit upstream gates driving pin B's net
+	sB := netDrvStart[netB]
+	cB := netDrvCount[netB]
+	for i := 0; i < cB; i++ {
+		drv := netDrvList[sB+i]
+		if drv >= 0 {
+			ug := drv >> 2
+			if gateNeededForDFS(ug) != 0 && gateVisit[ug] == 0 {
+				dfsOrderGate(ug)
+			}
+		}
+	}
+
+	gateVisit[g] = 2 // done
+	evalGates[nEvalGates] = g
+	nEvalGates = nEvalGates + 1
+}
+
+var gateReach [12]byte
+
+func gateNeededForDFS(g int) int {
+	return int(gateReach[g])
+}
+
+func updateNetValue(n int) {
+	cnt := netDrvCount[n]
+	if cnt <= 0 {
+		netVal[n] = MID_V
+		return
+	}
+	st := netDrvStart[n]
+	sum := 0
+	for i := 0; i < cnt; i++ {
+		drv := netDrvList[st+i]
+		if drv == -1 {
+			// 0% GND rail
+		} else if drv == -2 {
+			sum = sum + MAX_V
+		} else {
+			g := drv >> 2
+			port := drv & 3
+			if port == PIN_F {
+				sum = sum + gateOutF[g]
+			} else {
+				sum = sum + gateOutL[g]
+			}
+		}
+	}
+	if cnt == 1 {
+		netVal[n] = sum
+	} else if cnt == 2 {
+		netVal[n] = sum >> 1
+	} else {
+		netVal[n] = sum / cnt
+	}
+}
+
+func fillSlotBlock(slot int, v uint16) {
+	b := slot << 7
+	for s := 0; s < BLK_SIZE; s++ {
+		waveBuf[b+s] = v
+	}
+}
+
+func avgMultiNetBlock(n int) {
+	cnt := netDrvCount[n]
+	if cnt <= 0 {
+		return
+	}
+	st := netDrvStart[n]
+	dst := netSlot[n] << 7
+	for s := 0; s < BLK_SIZE; s++ {
+		sum := 0
+		for i := 0; i < cnt; i++ {
+			drv := netDrvList[st+i]
+			if drv == -1 {
+				// 0% GND
+			} else if drv == -2 {
+				sum = sum + MAX_V
+			} else {
+				dg := drv >> 2
+				dport := drv & 3
+				if dport == PIN_F {
+					sum = sum + int(waveBuf[((28+dg)<<7)+s])
+				} else {
+					sum = sum + int(waveBuf[((40+dg)<<7)+s])
+				}
+			}
+		}
+		if cnt == 2 {
+			waveBuf[dst+s] = uint16(sum >> 1)
+		} else {
+			waveBuf[dst+s] = uint16(sum / cnt)
+		}
+	}
+	netVal[n] = int(waveBuf[dst+BLK_SIZE-1])
+}
+
+func rebuildNets() {
+	for p := 0; p < NUM_PINS; p++ {
+		pinNet[p] = -1
+		pinHasWire[p] = 0
+	}
+	for w := 0; w < wireCount; w++ {
+		u := wireU[w]
+		v := wireV[w]
+		if u >= 0 && u < NUM_PINS && v >= 0 && v < NUM_PINS {
+			pinHasWire[u] = 1
+			pinHasWire[v] = 1
+		}
+	}
+
+	// Connected components over 48 pins
+	numNets = 0
+	var q [48]int
+	drvPos := 0
+	dynSlot := 3
+
+	for startP := 0; startP < NUM_PINS; startP++ {
+		if pinNet[startP] >= 0 {
+			continue
+		}
+		nId := numNets
+		numNets = numNets + 1
+		pinNet[startP] = nId
+		qHead := 0
+		qTail := 0
+		q[qTail] = startP
+		qTail = qTail + 1
+
+		netDrvStart[nId] = drvPos
+		dCnt := 0
+		hasGateDrv := 0
+
+		for qHead < qTail {
+			cur := q[qHead]
+			qHead = qHead + 1
+
+			// Does cur contribute a voltage driver to this net?
+			cg := cur >> 2
+			cport := cur & 3
+			if (cport == PIN_F || cport == PIN_L) && gateType[cg] != GT_NONE {
+				if drvPos < 144 {
+					netDrvList[drvPos] = cur
+					drvPos = drvPos + 1
+					dCnt = dCnt + 1
+					hasGateDrv = 1
+				}
+			}
+			if pinRail[cur] == RAIL_GND {
+				if drvPos < 144 {
+					netDrvList[drvPos] = -1
+					drvPos = drvPos + 1
+					dCnt = dCnt + 1
+				}
+			} else if pinRail[cur] == RAIL_VCC {
+				if drvPos < 144 {
+					netDrvList[drvPos] = -2
+					drvPos = drvPos + 1
+					dCnt = dCnt + 1
+				}
+			}
+
+			// Traverse incident wires
+			for w := 0; w < wireCount; w++ {
+				nb := -1
+				if wireU[w] == cur {
+					nb = wireV[w]
+				} else if wireV[w] == cur {
+					nb = wireU[w]
+				}
+				if nb >= 0 && pinNet[nb] < 0 {
+					pinNet[nb] = nId
+					q[qTail] = nb
+					qTail = qTail + 1
+				}
+			}
+		}
+
+		netDrvCount[nId] = dCnt
+		updateNetValue(nId)
+		v0 := clampV(netVal[nId])
+		if hasGateDrv != 0 && dynSlot <= 26 {
+			netSlot[nId] = dynSlot
+			fillSlotBlock(dynSlot, uint16(v0))
+			dynSlot = dynSlot + 1
+		} else {
+			if v0 <= 0 {
+				netSlot[nId] = 0
+			} else if v0 >= MAX_V {
+				netSlot[nId] = 2
+			} else if v0 == MID_V {
+				netSlot[nId] = 1
+			} else if dynSlot <= 26 {
+				netSlot[nId] = dynSlot
+				fillSlotBlock(dynSlot, uint16(v0))
+				dynSlot = dynSlot + 1
+			} else {
+				netSlot[nId] = 1
+			}
+		}
+	}
+
+	// Lazy backward reachability from listenPin (plus zoomed gate if inspecting)
+	for g := 0; g < NUM_GATES; g++ {
+		gateReach[g] = 0
+		gateVisit[g] = 0
+	}
+	for n := 0; n < numNets; n++ {
+		netNeeded[n] = 0
+	}
+	nEvalGates = 0
+	nEvalNets = 0
+
+	if listenPin < 0 || listenPin >= NUM_PINS {
+		return
+	}
+
+	var nq [48]int
+	nh := 0
+	nt := 0
+	lNet := pinNet[listenPin]
+	netNeeded[lNet] = 1
+	nq[nt] = lNet
+	nt = nt + 1
+
+	for nh < nt {
+		cn := nq[nh]
+		nh = nh + 1
+		st := netDrvStart[cn]
+		cnt := netDrvCount[cn]
+		for i := 0; i < cnt; i++ {
+			drv := netDrvList[st+i]
+			if drv >= 0 {
+				dg := drv >> 2
+				if gateReach[dg] == 0 {
+					gateReach[dg] = 1
+					na := pinNet[dg*4+PIN_A]
+					nb := pinNet[dg*4+PIN_B]
+					if netNeeded[na] == 0 {
+						netNeeded[na] = 1
+						nq[nt] = na
+						nt = nt + 1
+					}
+					if netNeeded[nb] == 0 {
+						netNeeded[nb] = 1
+						nq[nt] = nb
+						nt = nt + 1
+					}
+				}
+			}
+		}
+	}
+
+	// Post-order topological sort (breaks cycles deterministically with 1-sample feedback delay)
+	for g := 0; g < NUM_GATES; g++ {
+		if gateReach[g] != 0 && gateVisit[g] == 0 {
+			dfsOrderGate(g)
+		}
+	}
+	for n := 0; n < numNets; n++ {
+		if netNeeded[n] != 0 {
+			evalNets[nEvalNets] = n
+			nEvalNets = nEvalNets + 1
+		}
+	}
+
+	// Precompile flat per-step 128-sample block descriptors!
+	for idx := 0; idx < nEvalGates; idx++ {
+		eg := evalGates[idx]
+		evalType[idx] = gateType[eg]
+		sASlot := netSlot[pinNet[eg*4+PIN_A]]
+		sBSlot := netSlot[pinNet[eg*4+PIN_B]]
+
+		nf := pinNet[eg*4+PIN_F]
+		evalNetF[idx] = nf
+		dFSlot := 27
+		if netNeeded[nf] == 0 {
+			evalFMode[idx] = 0
+		} else if netDrvCount[nf] == 1 {
+			evalFMode[idx] = 1
+			dFSlot = netSlot[nf]
+		} else {
+			evalFMode[idx] = 2
+			dFSlot = 28 + eg
+		}
+
+		nl := pinNet[eg*4+PIN_L]
+		evalNetL[idx] = nl
+		dLSlot := 27
+		if netNeeded[nl] == 0 {
+			evalLMode[idx] = 0
+		} else if netDrvCount[nl] == 1 {
+			evalLMode[idx] = 1
+			dLSlot = netSlot[nl]
+		} else {
+			evalLMode[idx] = 2
+			dLSlot = 40 + eg
+		}
+
+		fl := 0
+		if evalLMode[idx] != 0 {
+			fl = fl | 1
+		}
+		bPin := eg*4 + PIN_B
+		if pinHasWire[bPin] != 0 || pinRail[bPin] != RAIL_FLOAT {
+			fl = fl | 2
+		}
+		evalFlags[idx] = fl
+		evalPacked[idx] = sASlot | (sBSlot << 8) | (dFSlot << 16) | (dLSlot << 24)
+	}
+}
+
+// ============================================================================
+// High-Speed 16,000 Hz Block-Evaluated Modular Analog DSP Engine
+// ============================================================================
+
+func pumpAudio() int {
+	space := audio_queue_space()
+	queued := QUEUE_MAX_FREE - space
+	if queued >= TARGET_CUSHION || space < AUDIO_CHUNK {
+		return queued
+	}
+
+	tabPtr := int(&dspTables[0])
+	batches := 0
+	for space >= AUDIO_CHUNK && queued < TARGET_CUSHION && batches < 6 {
+		if audioMuted != 0 || listenPin < 0 || nEvalGates == 0 {
+			v := uint16(MID_V)
+			if listenPin >= 0 && audioMuted == 0 {
+				v = uint16(clampV(netVal[pinNet[listenPin]]))
+			}
+			for i := 0; i < AUDIO_CHUNK; i++ {
+				audioBuf[i] = v
+			}
+			audio_queue_write(audioBuf[0:AUDIO_CHUNK])
+			scopeBuf[scopeWrite] = byte(int(v) >> 8)
+			scopeWrite = (scopeWrite + 1) % 80
+		} else {
+			lNet := pinNet[listenPin]
+			lBase := netSlot[lNet] << 7
+			nGates := nEvalGates
+
+			for blk := 0; blk < 2; blk++ {
+				for idx := 0; idx < nGates; idx++ {
+					g := evalGates[idx]
+					sb := g << 3
+					gateSt[sb] = evalType[idx]
+					gateSt[sb+1] = gateK[g]
+					gateSt[sb+2] = evalFlags[idx]
+
+					synth_gate_block(int(&gateSt[sb]), tabPtr, int(&echoBuf[g<<9]), evalPacked[idx], BLK_SIZE)
+
+					outF := gateSt[sb+6]
+					outL := gateSt[sb+7]
+					gateOutF[g] = outF
+					gateOutL[g] = outL
+
+					fm := evalFMode[idx]
+					if fm == 1 {
+						netVal[evalNetF[idx]] = outF
+					} else if fm == 2 {
+						avgMultiNetBlock(evalNetF[idx])
+					}
+
+					lm := evalLMode[idx]
+					if lm == 1 {
+						netVal[evalNetL[idx]] = outL
+					} else if lm == 2 {
+						avgMultiNetBlock(evalNetL[idx])
+					}
+				}
+
+				audio_queue_write(waveBuf[lBase : lBase+BLK_SIZE])
+				scopeBuf[scopeWrite] = byte(int(waveBuf[lBase]) >> 8)
+				scopeWrite = (scopeWrite + 1) % 80
+				scopeBuf[scopeWrite] = byte(int(waveBuf[lBase+32]) >> 8)
+				scopeWrite = (scopeWrite + 1) % 80
+				scopeBuf[scopeWrite] = byte(int(waveBuf[lBase+64]) >> 8)
+				scopeWrite = (scopeWrite + 1) % 80
+				scopeBuf[scopeWrite] = byte(int(waveBuf[lBase+96]) >> 8)
+				scopeWrite = (scopeWrite + 1) % 80
+			}
+		}
+		batches = batches + 1
+		space = audio_queue_space()
+		queued = QUEUE_MAX_FREE - space
+	}
+	return queued
+}
+
+// ============================================================================
+// Metadata & Geometry Helpers
+// ============================================================================
+
+func gateTypeName(gt int) string {
+	if gt == GT_SIN {
+		return "SIN"
+	} else if gt == GT_TRI {
+		return "TRI"
+	} else if gt == GT_RAMP {
+		return "RAMP"
+	} else if gt == GT_PULS {
+		return "PULS"
+	} else if gt == GT_NOIS {
+		return "NOIS"
+	} else if gt == GT_VCF {
+		return "VCF"
+	} else if gt == GT_BPF {
+		return "BPF"
+	} else if gt == GT_VCA {
+		return "VCA"
+	} else if gt == GT_RING {
+		return "RING"
+	} else if gt == GT_ENV {
+		return "ENV"
+	} else if gt == GT_SLEW {
+		return "SLEW"
+	} else if gt == GT_HOLD {
+		return "HOLD"
+	} else if gt == GT_ECHO {
+		return "ECHO"
+	} else if gt == GT_SEQ {
+		return "SEQ"
+	} else if gt == GT_MIX {
+		return "MIX"
+	}
+	return "?"
+}
+
+func gateBtnLabel(gt int) string {
+	if gt == GT_NONE {
+		return "NONE"
+	}
+	return gateTypeName(gt)
+}
+
+func gateHint(gt int) string {
+	if gt == GT_SIN || gt == GT_TRI || gt == GT_RAMP {
+		return "A+B+K:1V/oct F:wav L:sqr"
+	} else if gt == GT_PULS {
+		return "A+K:pitch B:PWM L:trig"
+	} else if gt == GT_NOIS {
+		return "B+K:rate F:rand L:>90%"
+	} else if gt == GT_VCF {
+		return "A:in B+K:LPF cut+res"
+	} else if gt == GT_BPF {
+		return "A:in B+K:BPF wah+res"
+	} else if gt == GT_VCA {
+		return "A:in B+K:2Q gain"
+	} else if gt == GT_RING {
+		return "A*B:4Q ring mod K:bias"
+	} else if gt == GT_ENV {
+		return "B:gate A+K:spd F:ADSR"
+	} else if gt == GT_SLEW {
+		return "A:in B+K:max slew L:act"
+	} else if gt == GT_HOLD {
+		return "A:in B/K:S&H / T&H"
+	} else if gt == GT_ECHO {
+		return "A:in B+K:BBD delay"
+	} else if gt == GT_SEQ {
+		return "Bach Jesu! K:tempo L:gt"
+	} else if gt == GT_MIX {
+		return "F:A+B*(K) L:A>B"
+	}
+	return "Undefined gate (tap type)"
+}
+
+func gateColor(gt int) int {
+	if gt == GT_NONE {
+		return COL_UNDEF
+	}
+	if gt <= GT_NOIS || gt == GT_SEQ {
+		return COL_VCO
+	}
+	if gt == GT_VCF || gt == GT_BPF {
+		return COL_FILT
+	}
+	if gt == GT_VCA || gt == GT_RING {
+		return COL_AMP
+	}
+	return COL_MOD
+}
+
+func wireColor(idx int) int {
+	m := idx % 6
+	if m == 0 {
+		return 0xFFE0 // Yellow
+	} else if m == 1 {
+		return 0x07FF // Cyan
+	} else if m == 2 {
+		return 0xFD20 // Orange
+	} else if m == 3 {
+		return 0xF81F // Magenta
+	} else if m == 4 {
+		return 0x57EA // Mint green
+	}
+	return 0xFE19 // Pink/Coral
+}
+
+func portLetter(port int) byte {
+	if port == PIN_A {
+		return 'A'
+	} else if port == PIN_B {
+		return 'B'
+	} else if port == PIN_F {
+		return 'F'
+	}
+	return 'L'
+}
+
+func cellX(g int) int {
+	return 4 + (g%4)*78
+}
+
+func cellY(g int) int {
+	return 24 + (g/4)*71
+}
+
+func pinBoardX(pin int) int {
+	g := pin >> 2
+	port := pin & 3
+	cx := cellX(g)
+	if port == PIN_A || port == PIN_B {
+		return cx + 7
+	}
+	if port == PIN_F {
+		return cx + 70
+	}
+	return cx + 35
+}
+
+func pinBoardY(pin int) int {
+	g := pin >> 2
+	port := pin & 3
+	cy := cellY(g)
+	if port == PIN_A {
+		return cy + 19
+	}
+	if port == PIN_B {
+		return cy + 39
+	}
+	if port == PIN_F {
+		return cy + 29
+	}
+	return cy + 63
+}
+
+// ============================================================================
+// Drawing Routines: 12-Gate Schematic Board & Zoomed Gate Editor
+// ============================================================================
+
+func drawPinTag(x int, y int, pin int, fg int, bg int) int {
+	g := (pin >> 2) + 1
+	tft_draw_char(x, y, 'G', fg, bg, 1)
+	x = x + 6
+	if g >= 10 {
+		tft_draw_char(x, y, '1', fg, bg, 1)
+		x = x + 6
+		tft_draw_char(x, y, byte('0'+(g-10)), fg, bg, 1)
+		x = x + 6
+	} else {
+		tft_draw_char(x, y, byte('0'+g), fg, bg, 1)
+		x = x + 6
+	}
+	tft_draw_char(x, y, '.', fg, bg, 1)
+	x = x + 6
+	tft_draw_char(x, y, portLetter(pin&3), fg, bg, 1)
+	return x + 6
+}
+
+func drawDGateOutline(x0 int, y0 int, w int, h int, col int) {
+	// Classic 1960s D-shaped Logic Gate: flat left back, straight shoulders, curved nose
+	flatW := (w * 55) / 100
+	xMid := x0 + flatW
+	xTip := x0 + w
+	yMid := y0 + h/2
+	yQ1 := y0 + h/5
+	yQ3 := y0 + h - h/5
+	xCurve := xMid + ((xTip-xMid)*68)/100
+
+	tft_draw_fast_vline(x0, y0, h+1, col)
+	tft_draw_fast_hline(x0, y0, flatW+1, col)
+	tft_draw_fast_hline(x0, y0+h, flatW+1, col)
+	tft_draw_line(xMid, y0, xCurve, yQ1, col)
+	tft_draw_line(xCurve, yQ1, xTip, yMid, col)
+	tft_draw_line(xTip, yMid, xCurve, yQ3, col)
+	tft_draw_line(xCurve, yQ3, xMid, y0+h, col)
+}
+
+func drawBoardHeader() {
+	tft_fill_rect(0, 0, SCREEN_W, 22, COL_HDR)
+	tft_draw_fast_hline(0, 22, SCREEN_W, COL_GRID)
+	DrawExitWedge()
+	DrawMenuWedge()
+
+	tft_set_text_datum(TL_DATUM)
+	cs := CornerSize()
+	xStart := cs + 6
+
+	if fromPin >= 0 {
+		tft_set_text_color(COL_SEL, COL_HDR)
+		tft_draw_string("FROM ", xStart, 7, 1)
+		nx := drawPinTag(xStart+30, 7, fromPin, COL_SEL, COL_HDR)
+		tft_set_text_color(COL_TEXT, COL_HDR)
+		tft_draw_string(" -> tap gate", nx, 7, 1)
+
+		// [CANCEL] button
+		tft_fill_round_rect(236, 3, 56, 16, 3, COL_DANGER)
+		tft_draw_round_rect(236, 3, 56, 16, 3, COL_SEL)
+		tft_set_text_datum(MC_DATUM)
+		tft_set_text_color(COL_TEXT, COL_DANGER)
+		tft_draw_string("CANCEL", 264, 11, 1)
+		tft_set_text_datum(TL_DATUM)
+		return
+	}
+
+	tft_set_text_color(COL_VCO, COL_HDR)
+	tft_draw_string("SYNTH", xStart, 3, 2)
+
+	if statusLen > 0 {
+		tft_set_text_color(COL_SEL, COL_HDR)
+		tft_draw_string(statusNote[0:statusLen], xStart+52, 7, 1)
+	} else if listenPin >= 0 {
+		if audioMuted != 0 {
+			tft_set_text_color(COL_DANGER, COL_HDR)
+			tft_draw_string("MUTED ", xStart+54, 7, 1)
+		} else {
+			tft_set_text_color(COL_SPK, COL_HDR)
+			tft_draw_string("LISTEN:", xStart+54, 7, 1)
+			nx := drawPinTag(xStart+98, 7, listenPin, COL_SPK, COL_HDR)
+			// Show active lazy-evaluated gate count
+			tft_set_text_color(COL_SUB, COL_HDR)
+			tft_draw_string(" (", nx+2, 7, 1)
+			tft_draw_int(nEvalGates, nx+14, 7, 1)
+			tft_draw_string("g)", nx+26, 7, 1)
+		}
+	} else {
+		tft_set_text_color(COL_SUB, COL_HDR)
+		tft_draw_string("Tap a gate to patch", xStart+52, 7, 1)
+	}
+}
+
+func drawOneBoardGate(g int) {
+	cx := cellX(g)
+	cy := cellY(g)
+	gt := gateType[g]
+	col := gateColor(gt)
+
+	bg := COL_PANEL
+	if gt != GT_NONE {
+		bg = COL_PANEL_ACT
+	}
+	tft_fill_round_rect(cx+1, cy+1, 76, 68, 4, bg)
+
+	// Gate index in top-left corner
+	gNum := g + 1
+	tft_set_text_color(COL_SUB, bg)
+	if gNum >= 10 {
+		tft_draw_char(cx+3, cy+3, '1', COL_SUB, bg, 1)
+		tft_draw_char(cx+8, cy+3, byte('0'+(gNum-10)), COL_SUB, bg, 1)
+	} else {
+		tft_draw_char(cx+3, cy+3, byte('0'+gNum), COL_SUB, bg, 1)
+	}
+
+	// Input leads A & B (left), output lead F (right), output lead L (going down)
+	pA := g*4 + PIN_A
+	pB := g*4 + PIN_B
+	pF := g*4 + PIN_F
+	pL := g*4 + PIN_L
+
+	tft_draw_fast_hline(cx+7, cy+19, 11, col)
+	tft_draw_fast_hline(cx+7, cy+39, 11, col)
+	tft_draw_fast_hline(cx+58, cy+29, 13, col)
+	tft_draw_fast_vline(cx+35, cy+50, 14, col)
+
+	// Pin solder dots & rail indicators
+	for port := 0; port < 4; port++ {
+		pid := g*4 + port
+		px := pinBoardX(pid)
+		py := pinBoardY(pid)
+		pcol := col
+		if pinRail[pid] == RAIL_GND {
+			pcol = 0x5AEB
+			tft_draw_char(px-2, py-9, '0', COL_SEL, bg, 1)
+		} else if pinRail[pid] == RAIL_VCC {
+			pcol = COL_AMP
+			tft_draw_char(px-2, py-9, '+', COL_AMP, bg, 1)
+		}
+		tft_fill_circle(px, py, 2, pcol)
+		if pid == fromPin {
+			tft_draw_circle(px, py, 5, COL_SEL)
+		}
+		if pid == listenPin {
+			tft_draw_circle(px, py, 4, COL_SPK)
+			tft_draw_circle(px, py, 5, COL_SPK)
+		}
+	}
+
+	// Logic Gate body (x: cx+18..cx+58, y: cy+8..cy+50)
+	drawDGateOutline(cx+18, cy+8, 40, 42, col)
+
+	// Gate Type text centered inside gate body
+	tft_set_text_datum(MC_DATUM)
+	tft_set_text_color(col, bg)
+	tft_draw_string(gateTypeName(gt), cx+36, cy+24, 1)
+	tft_set_text_datum(TL_DATUM)
+
+	// Mini K slider indicator inside lower gate body
+	if gt != GT_NONE {
+		tft_fill_rect(cx+22, cy+37, 22, 4, COL_BG)
+		kw := (gateK[g] * 20) >> 16
+		tft_fill_rect(cx+23, cy+38, kw+1, 2, COL_SEL)
+	}
+
+	// Live Jerboa LED on the downward L pin
+	ledCol := COL_LED_DIM
+	if gt != GT_NONE && gateOutL[g] > MID_V {
+		ledCol = COL_LED_ON
+		prevLedState[g] = 1
+	} else {
+		prevLedState[g] = 0
+	}
+	tft_fill_circle(cx+35, cy+56, 2, ledCol)
+
+	// Unused pin variable references kept clean
+	if pA < 0 || pB < 0 || pF < 0 || pL < 0 {
+		return
+	}
+}
+
+func drawBoardWires() {
+	for w := 0; w < wireCount; w++ {
+		u := wireU[w]
+		v := wireV[w]
+		x0 := pinBoardX(u)
+		y0 := pinBoardY(u)
+		x1 := pinBoardX(v)
+		y1 := pinBoardY(v)
+		wc := wireColor(w)
+		tft_draw_line(x0, y0, x1, y1, wc)
+		tft_fill_circle(x0, y0, 2, wc)
+		tft_fill_circle(x1, y1, 2, wc)
+	}
+}
+
+func drawBoardMenu() {
+	mx := 180
+	my := 23
+	mw := 138
+	mh := 166
+	tft_fill_round_rect(mx, my, mw, mh, 5, COL_HDR)
+	tft_draw_round_rect(mx, my, mw, mh, 5, COL_VCO)
+
+	tft_set_text_datum(MC_DATUM)
+	for i := 0; i < 7; i++ {
+		by := my + 4 + i*23
+		tft_fill_round_rect(mx+5, by, mw-10, 20, 3, COL_BTN)
+		tft_draw_round_rect(mx+5, by, mw-10, 20, 3, COL_GRID)
+		tft_set_text_color(COL_TEXT, COL_BTN)
+		if i == 0 {
+			tft_draw_string("Demo: Jesu (VCF)", mx+mw/2, by+10, 1)
+		} else if i == 1 {
+			tft_draw_string("Demo: Jesu (NoVCF)", mx+mw/2, by+10, 1)
+		} else if i == 2 {
+			tft_draw_string("Demo: Sci-Fi Lab", mx+mw/2, by+10, 1)
+		} else if i == 3 {
+			tft_draw_string("Demo: Ring Bell", mx+mw/2, by+10, 1)
+		} else if i == 4 {
+			tft_draw_string("Save Patch", mx+mw/2, by+10, 1)
+		} else if i == 5 {
+			tft_draw_string("Load Patch", mx+mw/2, by+10, 1)
+		} else {
+			tft_set_text_color(0xFBE0, COL_BTN)
+			tft_draw_string("Clear All Gates", mx+mw/2, by+10, 1)
+		}
+	}
+	tft_set_text_datum(TL_DATUM)
+}
+
+func drawBoardScreen() {
+	tft_fill_screen(COL_BG)
+	drawBoardHeader()
+	for g := 0; g < NUM_GATES; g++ {
+		drawOneBoardGate(g)
+	}
+	drawBoardWires()
+	if menuOpen != 0 {
+		drawBoardMenu()
+	}
+}
+
+func refreshBoardLeds() {
+	if viewMode != VIEW_BOARD || menuOpen != 0 {
+		return
+	}
+	for g := 0; g < NUM_GATES; g++ {
+		if gateType[g] == GT_NONE {
+			continue
+		}
+		on := byte(0)
+		if gateOutL[g] > MID_V {
+			on = 1
+		}
+		if on != prevLedState[g] {
+			prevLedState[g] = on
+			cx := cellX(g)
+			cy := cellY(g)
+			col := COL_LED_DIM
+			if on != 0 {
+				col = COL_LED_ON
+			}
+			tft_fill_circle(cx+35, cy+56, 2, col)
+		}
+	}
+}
+
+// ============================================================================
+// Zoomed Single-Gate Editor View
+// ============================================================================
+
+func drawMiniScope() {
+	sx := 234
+	sy := 3
+	sw := 82
+	sh := 16
+	tft_fill_rect(sx, sy, sw, sh, 0x0000)
+	tft_draw_rect(sx, sy, sw, sh, COL_GRID)
+	prevY := sy + sh/2
+	for i := 0; i < 80; i++ {
+		idx := (scopeWrite + i) % 80
+		val := int(scopeBuf[idx])
+		py := sy + sh - 2 - ((val * (sh - 3)) >> 8)
+		if i > 0 {
+			tft_draw_line(sx+i, prevY, sx+1+i, py, COL_FILT)
+		}
+		prevY = py
+	}
+}
+
+func countPinWires(pin int) (int, int) {
+	cnt := 0
+	firstOther := -1
+	for w := 0; w < wireCount; w++ {
+		if wireU[w] == pin {
+			if cnt == 0 {
+				firstOther = wireV[w]
+			}
+			cnt = cnt + 1
+		} else if wireV[w] == pin {
+			if cnt == 0 {
+				firstOther = wireU[w]
+			}
+			cnt = cnt + 1
+		}
+	}
+	return cnt, firstOther
+}
+
+func drawZoomPinPad(port int) {
+	px := 4
+	py := 25
+	pw := 92
+	ph := 36
+	if port == PIN_B {
+		py = 65
+	} else if port == PIN_F {
+		px = 224
+		pw = 92
+	} else if port == PIN_L {
+		px = 224
+		py = 65
+		pw = 92
+	}
+
+	pid := zoomGate*4 + port
+	isSel := (selPort == port)
+	bg := COL_PANEL
+	border := COL_GRID
+	if isSel {
+		bg = COL_PANEL_ACT
+		border = COL_SEL
+	}
+	tft_fill_round_rect(px, py, pw, ph, 4, bg)
+	tft_draw_round_rect(px, py, pw, ph, 4, border)
+
+	// Pin letter & direction tag
+	pCol := COL_TEXT
+	if isSel {
+		pCol = COL_SEL
+	}
+	tft_draw_char(px+5, py+4, portLetter(port), pCol, bg, 2)
+
+	// Badges [SPK] / [FRM]
+	if pid == listenPin {
+		tft_set_text_color(COL_SPK, bg)
+		tft_draw_string("SPK", px+pw-22, py+4, 1)
+	} else if pid == fromPin {
+		tft_set_text_color(COL_SEL, bg)
+		tft_draw_string("FRM", px+pw-22, py+4, 1)
+	}
+
+	// Connection description
+	wCnt, other := countPinWires(pid)
+	tft_set_text_color(COL_SUB, bg)
+	if wCnt > 0 {
+		nx := drawPinTag(px+22, py+6, other, COL_VCO, bg)
+		if wCnt > 1 {
+			tft_set_text_color(COL_SEL, bg)
+			tft_draw_char(nx, py+6, '+', COL_SEL, bg, 1)
+			tft_draw_int(wCnt-1, nx+6, py+6, 1)
+		}
+	} else if pinRail[pid] == RAIL_GND {
+		tft_set_text_color(COL_SEL, bg)
+		tft_draw_string("0% GND", px+22, py+6, 1)
+	} else if pinRail[pid] == RAIL_VCC {
+		tft_set_text_color(COL_AMP, bg)
+		tft_draw_string("100% VCC", px+22, py+6, 1)
+	} else if port == PIN_A || port == PIN_B {
+		tft_draw_string("50% flt", px+22, py+6, 1)
+	} else {
+		tft_draw_string("out", px+22, py+6, 1)
+	}
+
+	// Live voltage meter bar at bottom of pad
+	v := netVal[pinNet[pid]]
+	if (port == PIN_F || port == PIN_L) && gateType[zoomGate] != GT_NONE && wCnt == 0 && pinRail[pid] == RAIL_FLOAT {
+		if port == PIN_F {
+			v = gateOutF[zoomGate]
+		} else {
+			v = gateOutL[zoomGate]
+		}
+	}
+	tft_fill_rect(px+5, py+25, pw-10, 6, 0x0000)
+	vw := (clampV(v) * (pw - 12)) >> 16
+	barCol := COL_FILT
+	if port == PIN_L {
+		barCol = COL_LED_ON
+	}
+	tft_fill_rect(px+6, py+26, vw, 4, barCol)
+}
+
+func drawZoomCenterGate() {
+	gt := gateType[zoomGate]
+	col := gateColor(gt)
+	tft_fill_rect(98, 24, 124, 80, COL_BG)
+
+	// Schematic leads from 4 pads into zoomed Logic Gate (x=122..194, y=30..82)
+	tft_draw_fast_hline(96, 43, 26, col)  // Pin A lead (pad y=25..61)
+	tft_draw_fast_hline(96, 73, 26, col)  // Pin B lead (pad y=65..101)
+	tft_draw_fast_hline(194, 56, 30, col) // Pin F lead (pad y=25..61)
+	// Pin L lead going DOWN from bottom of gate (154, 82 -> 154, 94 -> 224, 94)
+	tft_draw_fast_vline(154, 82, 13, col)
+	tft_draw_fast_hline(154, 94, 70, col)
+
+	drawDGateOutline(122, 30, 72, 52, col)
+
+	tft_set_text_datum(MC_DATUM)
+	tft_set_text_color(col, COL_BG)
+	tft_draw_string(gateTypeName(gt), 154, 55, 2)
+	tft_set_text_datum(TL_DATUM)
+
+	// Live LED on L lead
+	ledCol := COL_LED_DIM
+	if gt != GT_NONE && gateOutL[zoomGate] > MID_V {
+		ledCol = COL_LED_ON
+	}
+	tft_fill_circle(154, 88, 4, ledCol)
+	tft_draw_circle(154, 88, 4, COL_TEXT)
+}
+
+func drawActionBtn(x int, y int, w int, h int, label string, active int, enabled int, actCol int) {
+	bg := COL_BTN
+	fg := COL_TEXT
+	border := COL_GRID
+	if active != 0 {
+		bg = actCol
+		fg = 0x0000
+		border = COL_TEXT
+	} else if enabled == 0 {
+		fg = COL_UNDEF
+	}
+	tft_fill_round_rect(x, y, w, h, 4, bg)
+	tft_draw_round_rect(x, y, w, h, 4, border)
+	tft_set_text_datum(MC_DATUM)
+	tft_set_text_color(fg, bg)
+	tft_draw_string(label, x+w/2, y+h/2, 1)
+	tft_set_text_datum(TL_DATUM)
+}
+
+func drawZoomActions() {
+	pid := zoomGate*4 + selPort
+	y := 105
+	h := 26
+
+	isFrom := 0
+	if fromPin == pid {
+		isFrom = 1
+	}
+	canTo := 0
+	if fromPin >= 0 && fromPin != pid {
+		canTo = 1
+	}
+	isListen := 0
+	if listenPin == pid {
+		isListen = 1
+	}
+	isInput := 0
+	if selPort == PIN_A || selPort == PIN_B {
+		isInput = 1
+	}
+	isGnd := 0
+	if pinRail[pid] == RAIL_GND {
+		isGnd = 1
+	}
+	isVcc := 0
+	if pinRail[pid] == RAIL_VCC {
+		isVcc = 1
+	}
+
+	drawActionBtn(4, y, 52, h, "FROM", isFrom, 1, COL_SEL)
+	drawActionBtn(60, y, 44, h, "TO", canTo, canTo, COL_VCO)
+	drawActionBtn(108, y, 64, h, "LISTEN", isListen, 1, COL_SPK)
+	drawActionBtn(176, y, 40, h, "0%", isGnd, isInput, COL_SEL)
+	drawActionBtn(220, y, 46, h, "100%", isVcc, isInput, COL_AMP)
+
+	// [CUT] unwire / reset pin to 50% float
+	tft_fill_round_rect(270, y, 46, h, 4, COL_DANGER)
+	tft_draw_round_rect(270, y, 46, h, 4, COL_GRID)
+	tft_set_text_datum(MC_DATUM)
+	tft_set_text_color(COL_TEXT, COL_DANGER)
+	tft_draw_string("CUT", 293, y+h/2, 1)
+	tft_set_text_datum(TL_DATUM)
+}
+
+func drawZoomSlider() {
+	tft_fill_rect(0, 133, SCREEN_W, 30, COL_BG)
+
+	// Formula / pin hint line right above slider
+	tft_set_text_color(COL_SUB, COL_BG)
+	tft_draw_string(gateHint(gateType[zoomGate]), 28, 133, 1)
+
+	// Slider K track (y = 143..161)
+	tft_set_text_color(COL_SEL, COL_BG)
+	tft_draw_char(8, 145, 'K', COL_SEL, COL_BG, 2)
+
+	tx := 28
+	ty := 144
+	tw := 246
+	th := 16
+	tft_fill_round_rect(tx, ty, tw, th, 4, COL_PANEL)
+	tft_draw_round_rect(tx, ty, tw, th, 4, COL_GRID)
+
+	k := gateK[zoomGate]
+	pos := (k * (tw - 14)) >> 16
+	tft_fill_rect(tx+3, ty+6, pos+4, 4, COL_VCO)
+	tft_fill_round_rect(tx+2+pos, ty+2, 10, th-4, 2, COL_SEL)
+
+	pct := (k*100 + 32768) >> 16
+	tft_set_text_color(COL_TEXT, COL_BG)
+	tft_draw_int(pct, 280, 148, 1)
+	tft_draw_string("%", 304, 148, 1)
+}
+
+func drawZoomTypeGrid() {
+	cur := gateType[zoomGate]
+	for t := 0; t < 16; t++ {
+		col := t % 4
+		row := t / 4
+		bx := 4 + col*78
+		by := 165 + row*18
+		bw := 76
+		bh := 17
+
+		bg := COL_PANEL
+		fg := gateColor(t)
+		border := COL_GRID
+		if t == GT_NONE {
+			fg = COL_SUB
+		}
+		if t == cur {
+			bg = fg
+			fg = 0x0000
+			border = COL_TEXT
+		}
+		tft_fill_round_rect(bx, by, bw, bh, 3, bg)
+		tft_draw_round_rect(bx, by, bw, bh, 3, border)
+		tft_set_text_datum(MC_DATUM)
+		tft_set_text_color(fg, bg)
+		tft_draw_string(gateBtnLabel(t), bx+bw/2, by+8, 1)
+	}
+	tft_set_text_datum(TL_DATUM)
+}
+
+func drawZoomHeader() {
+	tft_fill_rect(0, 0, SCREEN_W, 22, COL_HDR)
+	tft_draw_fast_hline(0, 22, SCREEN_W, COL_GRID)
+	DrawExitWedge()
+
+	// [< BOARD] zoom-out button
+	tft_fill_round_rect(24, 3, 62, 16, 3, COL_BTN_HI)
+	tft_draw_round_rect(24, 3, 62, 16, 3, COL_TEXT)
+	tft_set_text_datum(MC_DATUM)
+	tft_set_text_color(COL_TEXT, COL_BTN_HI)
+	tft_draw_string("< BOARD", 55, 11, 1)
+
+	// [<] GATE #n [>]
+	tft_fill_round_rect(92, 3, 22, 16, 3, COL_BTN)
+	tft_draw_string("<", 103, 11, 1)
+	tft_fill_round_rect(204, 3, 22, 16, 3, COL_BTN)
+	tft_draw_string(">", 215, 11, 1)
+
+	tft_set_text_datum(TL_DATUM)
+	tft_set_text_color(COL_SEL, COL_HDR)
+	tft_draw_string("GATE #", 122, 7, 1)
+	tft_draw_int(zoomGate+1, 160, 7, 1)
+
+	drawMiniScope()
+}
+
+func drawZoomScreen() {
+	tft_fill_screen(COL_BG)
+	drawZoomHeader()
+	drawZoomCenterGate()
+	for p := 0; p < 4; p++ {
+		drawZoomPinPad(p)
+	}
+	drawZoomActions()
+	drawZoomSlider()
+	drawZoomTypeGrid()
+}
+
+func refreshZoomLive() {
+	if viewMode != VIEW_ZOOM {
+		return
+	}
+	drawMiniScope()
+	// Refresh LED & voltage bars cleanly
+	gt := gateType[zoomGate]
+	ledCol := COL_LED_DIM
+	if gt != GT_NONE && gateOutL[zoomGate] > MID_V {
+		ledCol = COL_LED_ON
+	}
+	tft_fill_circle(154, 88, 3, ledCol)
+
+	for port := 0; port < 4; port++ {
+		px := 4
+		py := 25
+		pw := 92
+		if port == PIN_B {
+			py = 65
+		} else if port == PIN_F {
+			px = 224
+		} else if port == PIN_L {
+			px = 224
+			py = 65
+		}
+		pid := zoomGate*4 + port
+		v := netVal[pinNet[pid]]
+		if (port == PIN_F || port == PIN_L) && gt != GT_NONE && pinHasWire[pid] == 0 && pinRail[pid] == RAIL_FLOAT {
+			if port == PIN_F {
+				v = gateOutF[zoomGate]
+			} else {
+				v = gateOutL[zoomGate]
+			}
+		}
+		vw := (clampV(v) * (pw - 12)) >> 16
+		barCol := COL_FILT
+		if port == PIN_L {
+			barCol = COL_LED_ON
+		}
+		if vw > 0 {
+			tft_fill_rect(px+6, py+26, vw, 4, barCol)
+		}
+		if vw < pw-12 {
+			tft_fill_rect(px+6+vw, py+26, (pw-12)-vw, 4, 0x0000)
+		}
+	}
+}
+
+// ============================================================================
+// Patch Operations, Presets & Persistence
+// ============================================================================
+
+func addWire(u int, v int) {
+	if u < 0 || v < 0 || u == v || wireCount >= MAX_WIRES {
+		return
+	}
+	for w := 0; w < wireCount; w++ {
+		if (wireU[w] == u && wireV[w] == v) || (wireU[w] == v && wireV[w] == u) {
+			return
+		}
+	}
+	wireU[wireCount] = u
+	wireV[wireCount] = v
+	wireCount = wireCount + 1
+
+	// Clear rail overrides on newly wired inputs so external signal drives cleanly
+	if (u&3) == PIN_A || (u&3) == PIN_B {
+		pinRail[u] = RAIL_FLOAT
+	}
+	if (v&3) == PIN_A || (v&3) == PIN_B {
+		pinRail[v] = RAIL_FLOAT
+	}
+	rebuildNets()
+}
+
+func cutPinWires(pin int) {
+	dst := 0
+	for w := 0; w < wireCount; w++ {
+		if wireU[w] != pin && wireV[w] != pin {
+			wireU[dst] = wireU[w]
+			wireV[dst] = wireV[w]
+			dst = dst + 1
+		}
+	}
+	wireCount = dst
+	pinRail[pin] = RAIL_FLOAT
+	if fromPin == pin {
+		fromPin = -1
+	}
+	rebuildNets()
+}
+
+func loadPresetJesu() {
+	clearAllPatch()
+	// Switched-On Bach WITH VCF: SEQ -> RAMP VCO -> Resonant VCF + ENV -> VCA!
+	// G1: SEQ (~4.5 eighth-notes/sec crisp Baroque tempo!)
+	gateType[0] = GT_SEQ
+	gateK[0] = 39500
+	// G2: RAMP VCO (concert treble register ~390..780 Hz)
+	gateType[1] = GT_RAMP
+	gateK[1] = 39500
+	pinRail[1*4+PIN_B] = RAIL_VCC
+	// G3: ENV (crisp harpsichord/Moog attack + 45% singing sustain)
+	gateType[2] = GT_ENV
+	gateK[2] = 39000
+	// G4: VCF (2-pole resonant low-pass swept by ENV.F on B!)
+	gateType[3] = GT_VCF
+	gateK[3] = 35000
+	// G5: VCA (shaped by ENV.F on B)
+	gateType[4] = GT_VCA
+	gateK[4] = 35000
+
+	addWire(0*4+PIN_F, 1*4+PIN_A) // SEQ.F  -> RAMP.A
+	addWire(0*4+PIN_L, 2*4+PIN_B) // SEQ.L  -> ENV.B
+	addWire(1*4+PIN_F, 3*4+PIN_A) // RAMP.F -> VCF.A
+	addWire(2*4+PIN_F, 3*4+PIN_B) // ENV.F  -> VCF.B
+	addWire(3*4+PIN_F, 4*4+PIN_A) // VCF.F  -> VCA.A
+	addWire(2*4+PIN_F, 4*4+PIN_B) // ENV.F  -> VCA.B
+
+	listenPin = 4*4 + PIN_F
+	rebuildNets()
+	setStatus("Jesu (VCF)")
+}
+
+func loadPresetJesuNoVcf() {
+	clearAllPatch()
+	// Bach Jesu WITHOUT VCF: SEQ -> TRI/RAMP mix or TRI + ENV -> VCA!
+	// Uses exact same RAMP VCO + ENV -> VCA (bypassing VCF) for direct A/B comparison!
+	gateType[0] = GT_SEQ
+	gateK[0] = 39500
+	gateType[1] = GT_RAMP
+	gateK[1] = 39500
+	pinRail[1*4+PIN_B] = RAIL_VCC
+	gateType[2] = GT_ENV
+	gateK[2] = 39000
+	gateType[3] = GT_VCA
+	gateK[3] = 35000
+
+	addWire(0*4+PIN_F, 1*4+PIN_A) // SEQ.F  -> RAMP.A
+	addWire(0*4+PIN_L, 2*4+PIN_B) // SEQ.L  -> ENV.B
+	addWire(1*4+PIN_F, 3*4+PIN_A) // RAMP.F -> VCA.A
+	addWire(2*4+PIN_F, 3*4+PIN_B) // ENV.F  -> VCA.B
+
+	listenPin = 3*4 + PIN_F
+	rebuildNets()
+	setStatus("Jesu (NoVCF)")
+}
+
+func loadPresetSciFi() {
+	clearAllPatch()
+	// 1960s Buchla / Forbidden Planet computer bleeps + BBD space echo!
+	// G1: NOIS -> G2: HOLD (~7 steps/sec) -> G3: SLEW -> G4: RAMP (300..1800 Hz) -> G5: VCF -> G6: ECHO
+	gateType[0] = GT_NOIS
+	gateK[0] = 65000
+	gateType[1] = GT_HOLD
+	gateK[1] = 33000
+	gateSt[1*8+4] = 44000
+	gateSt[1*8+3] = 0xFE0000 // trigger first random sample immediately!
+	gateType[2] = GT_SLEW
+	gateK[2] = 41000
+	gateSt[2*8+4] = 44000
+	gateType[3] = GT_RAMP
+	gateK[3] = 40500
+	pinRail[3*4+PIN_B] = RAIL_VCC
+	gateType[4] = GT_VCF
+	gateK[4] = 39000
+	gateType[5] = GT_ECHO
+	gateK[5] = 54000
+
+	addWire(0*4+PIN_F, 1*4+PIN_A) // NOIS.F -> HOLD.A
+	addWire(1*4+PIN_F, 2*4+PIN_A) // HOLD.F -> SLEW.A
+	addWire(2*4+PIN_F, 3*4+PIN_A) // SLEW.F -> RAMP.A
+	addWire(3*4+PIN_F, 4*4+PIN_A) // RAMP.F -> VCF.A
+	addWire(1*4+PIN_F, 4*4+PIN_B) // HOLD.F -> VCF.B
+	addWire(4*4+PIN_F, 5*4+PIN_A) // VCF.F  -> ECHO.A
+
+	listenPin = 5*4 + PIN_F
+	rebuildNets()
+	setStatus("Sci-Fi Lab")
+}
+
+func loadPresetRingBell() {
+	clearAllPatch()
+	// Dual VCO + 1.6 Hz LFO FM into 4-Quadrant Ring Modulator!
+	gateType[0] = GT_TRI
+	gateK[0] = 36000
+	pinRail[0*4+PIN_A] = RAIL_GND
+	pinRail[0*4+PIN_B] = RAIL_GND
+	gateType[1] = GT_SIN
+	gateK[1] = 37000
+	pinRail[1*4+PIN_A] = RAIL_VCC
+	gateType[2] = GT_SIN
+	gateK[2] = 44000
+	pinRail[2*4+PIN_A] = RAIL_VCC
+	gateType[3] = GT_RING
+	gateK[3] = 32768
+
+	addWire(0*4+PIN_F, 2*4+PIN_B) // LFO.F  -> SIN2.B
+	addWire(1*4+PIN_F, 3*4+PIN_A) // SIN1.F -> RING.A
+	addWire(2*4+PIN_F, 3*4+PIN_B) // SIN2.F -> RING.B
+
+	listenPin = 3*4 + PIN_F
+	rebuildNets()
+	setStatus("Ring Bell")
+}
+
+func savePatchFile() {
+	// Compact 200-byte binary patch format ("SYN1")
+	patchBuf[0] = 'S'
+	patchBuf[1] = 'Y'
+	patchBuf[2] = 'N'
+	patchBuf[3] = '1'
+	patchBuf[4] = byte(wireCount)
+	patchBuf[5] = byte(listenPin + 1)
+	pos := 8
+	for g := 0; g < NUM_GATES; g++ {
+		patchBuf[pos] = byte(gateType[g])
+		patchBuf[pos+1] = byte(gateK[g] & 255)
+		patchBuf[pos+2] = byte((gateK[g] >> 8) & 255)
+		pos = pos + 3
+	}
+	for p := 0; p < NUM_PINS; p++ {
+		patchBuf[pos] = byte(pinRail[p])
+		pos = pos + 1
+	}
+	for w := 0; w < wireCount; w++ {
+		patchBuf[pos] = byte(wireU[w])
+		patchBuf[pos+1] = byte(wireV[w])
+		pos = pos + 2
+	}
+	ok := fs_write("/sd/synth.pat", patchBuf[0:pos])
+	if !ok {
+		ok = fs_write("/flash/synth.pat", patchBuf[0:pos])
+	}
+	if ok {
+		setStatus("Saved!")
+	} else {
+		setStatus("Save err")
+	}
+}
+
+func loadPatchFile() {
+	n := fs_read("/sd/synth.pat", 0, patchBuf[0:256])
+	if n < 92 {
+		n = fs_read("/flash/synth.pat", 0, patchBuf[0:256])
+	}
+	if n < 92 || patchBuf[0] != 'S' || patchBuf[1] != 'Y' || patchBuf[2] != 'N' || patchBuf[3] != '1' {
+		setStatus("No patch")
+		return
+	}
+	clearAllPatch()
+	wc := int(patchBuf[4])
+	if wc > MAX_WIRES {
+		wc = MAX_WIRES
+	}
+	lp := int(patchBuf[5]) - 1
+	pos := 8
+	for g := 0; g < NUM_GATES; g++ {
+		gt := int(patchBuf[pos])
+		if gt > GT_MIX {
+			gt = GT_NONE
+		}
+		gateType[g] = gt
+		gateK[g] = int(patchBuf[pos+1]) | (int(patchBuf[pos+2]) << 8)
+		resetGateRuntime(g)
+		pos = pos + 3
+	}
+	for p := 0; p < NUM_PINS; p++ {
+		r := int(patchBuf[pos])
+		if r > RAIL_VCC {
+			r = RAIL_FLOAT
+		}
+		pinRail[p] = r
+		pos = pos + 1
+	}
+	for w := 0; w < wc && pos+1 < n; w++ {
+		u := int(patchBuf[pos])
+		v := int(patchBuf[pos+1])
+		if u < NUM_PINS && v < NUM_PINS && u != v {
+			wireU[wireCount] = u
+			wireV[wireCount] = v
+			wireCount = wireCount + 1
+		}
+		pos = pos + 2
+	}
+	if lp >= -1 && lp < NUM_PINS {
+		listenPin = lp
+	}
+	rebuildNets()
+	setStatus("Loaded!")
+}
+
+// ============================================================================
+// Touch Event Handling
+// ============================================================================
+
+func enterGateZoom(g int) {
+	zoomGate = g
+	viewMode = VIEW_ZOOM
+	if fromPin >= 0 {
+		// Pre-select first open input pin so user can tap [TO] right away
+		if pinHasWire[g*4+PIN_A] == 0 && fromPin != g*4+PIN_A {
+			selPort = PIN_A
+		} else if pinHasWire[g*4+PIN_B] == 0 && fromPin != g*4+PIN_B {
+			selPort = PIN_B
+		} else {
+			selPort = PIN_A
+		}
+	} else {
+		selPort = PIN_F
+	}
+	drawZoomScreen()
+}
+
+func updateSliderFromX(tx int) {
+	rel := tx - 32
+	if rel < 0 {
+		rel = 0
+	}
+	if rel > 234 {
+		rel = 234
+	}
+	newK := (rel * MAX_V) / 234
+	if newK != gateK[zoomGate] {
+		gateK[zoomGate] = newK
+		drawZoomSlider()
+	}
+}
+
+func handleBoardClick(tx int, ty int) {
+	cs := CornerSize()
+	hitSz := cs
+	if hitSz < 24 {
+		hitSz = 24
+	}
+
+	if menuOpen != 0 {
+		mx := 180
+		my := 23
+		mw := 138
+		mh := 166
+		menuOpen = 0
+		if tx >= mx && tx < mx+mw && ty >= my && ty < my+mh {
+			idx := (ty - (my + 4)) / 23
+			if idx == 0 {
+				loadPresetJesu()
+			} else if idx == 1 {
+				loadPresetJesuNoVcf()
+			} else if idx == 2 {
+				loadPresetSciFi()
+			} else if idx == 3 {
+				loadPresetRingBell()
+			} else if idx == 4 {
+				savePatchFile()
+			} else if idx == 5 {
+				loadPatchFile()
+			} else if idx == 6 {
+				clearAllPatch()
+			}
+		}
+		drawBoardScreen()
+		return
+	}
+
+	// NE Menu Wedge
+	if ty <= hitSz && tx >= SCREEN_W-hitSz {
+		menuOpen = 1
+		drawBoardMenu()
+		return
+	}
+
+	// [CANCEL] pending FROM wire in header
+	if fromPin >= 0 && ty < 22 && tx >= 232 && tx <= 294 {
+		fromPin = -1
+		drawBoardScreen()
+		return
+	}
+
+	// Header tap toggles mute when listening
+	if ty < 22 && listenPin >= 0 && tx >= cs+48 && tx < 230 {
+		if audioMuted == 0 {
+			audioMuted = 1
+		} else {
+			audioMuted = 0
+		}
+		statusLen = 0
+		drawBoardHeader()
+		return
+	}
+
+	// 12-Gate Grid (4 cols x 3 rows)
+	if ty >= 24 && ty < 238 && tx >= 4 && tx < 316 {
+		col := (tx - 4) / 78
+		row := (ty - 24) / 71
+		if col >= 0 && col < 4 && row >= 0 && row < 3 {
+			statusLen = 0
+			enterGateZoom(row*4 + col)
+		}
+	}
+}
+
+func handleZoomClick(tx int, ty int) {
+	// Header controls
+	if ty < 22 {
+		if tx >= 22 && tx <= 88 {
+			viewMode = VIEW_BOARD
+			drawBoardScreen()
+			return
+		}
+		if tx >= 90 && tx <= 118 {
+			zoomGate = (zoomGate + 11) % NUM_GATES
+			drawZoomScreen()
+			return
+		}
+		if tx >= 200 && tx <= 230 {
+			zoomGate = (zoomGate + 1) % NUM_GATES
+			drawZoomScreen()
+			return
+		}
+		return
+	}
+
+	// 4 Pin Pads (A, B on left; F, L on right; center gate toggles F/L)
+	if ty >= 24 && ty <= 102 {
+		newPort := -1
+		if tx <= 100 {
+			if ty < 63 {
+				newPort = PIN_A
+			} else {
+				newPort = PIN_B
+			}
+		} else if tx >= 220 {
+			if ty < 63 {
+				newPort = PIN_F
+			} else {
+				newPort = PIN_L
+			}
+		} else {
+			if ty >= 78 {
+				newPort = PIN_L
+			} else {
+				newPort = PIN_F
+			}
+		}
+		if newPort >= 0 && newPort != selPort {
+			oldPort := selPort
+			selPort = newPort
+			drawZoomPinPad(oldPort)
+			drawZoomPinPad(selPort)
+			drawZoomActions()
+		}
+		return
+	}
+
+	// Pin Action Row (y = 104 .. 132)
+	if ty >= 104 && ty <= 132 {
+		pid := zoomGate*4 + selPort
+		if tx >= 4 && tx <= 56 {
+			// [FROM] -> arm wire start and zoom out to 12-gate board
+			fromPin = pid
+			viewMode = VIEW_BOARD
+			drawBoardScreen()
+			return
+		}
+		if tx >= 58 && tx <= 105 {
+			// [TO] -> complete wire from armed fromPin to pid
+			if fromPin >= 0 && fromPin != pid {
+				addWire(fromPin, pid)
+				fromPin = -1
+				for p := 0; p < 4; p++ {
+					drawZoomPinPad(p)
+				}
+				drawZoomActions()
+			}
+			return
+		}
+		if tx >= 107 && tx <= 173 {
+			// [LISTEN] -> toggle speaker routing to pid
+			if listenPin == pid {
+				listenPin = -1
+			} else {
+				listenPin = pid
+				audioMuted = 0
+			}
+			rebuildNets()
+			for p := 0; p < 4; p++ {
+				drawZoomPinPad(p)
+			}
+			drawZoomActions()
+			return
+		}
+		if tx >= 175 && tx <= 217 {
+			// [0%] GND rail tie (inputs A or B)
+			if selPort == PIN_A || selPort == PIN_B {
+				if pinRail[pid] == RAIL_GND {
+					pinRail[pid] = RAIL_FLOAT
+				} else {
+					pinRail[pid] = RAIL_GND
+				}
+				rebuildNets()
+				drawZoomPinPad(selPort)
+				drawZoomActions()
+			}
+			return
+		}
+		if tx >= 219 && tx <= 266 {
+			// [100%] VCC rail tie (inputs A or B)
+			if selPort == PIN_A || selPort == PIN_B {
+				if pinRail[pid] == RAIL_VCC {
+					pinRail[pid] = RAIL_FLOAT
+				} else {
+					pinRail[pid] = RAIL_VCC
+				}
+				rebuildNets()
+				drawZoomPinPad(selPort)
+				drawZoomActions()
+			}
+			return
+		}
+		if tx >= 268 && tx <= 316 {
+			// [CUT] unwire & float 50%
+			cutPinWires(pid)
+			for p := 0; p < 4; p++ {
+				drawZoomPinPad(p)
+			}
+			drawZoomActions()
+			return
+		}
+		return
+	}
+
+	// Draggable K Slider (y = 134 .. 163)
+	if ty >= 134 && ty <= 163 && tx >= 20 && tx <= 284 {
+		updateSliderFromX(tx)
+		kDragging = 1
+		return
+	}
+
+	// 4x4 Module Type Grid (y = 164 .. 239)
+	if ty >= 164 && ty < 239 && tx >= 4 && tx < 316 {
+		col := (tx - 4) / 78
+		row := (ty - 165) / 18
+		if col >= 0 && col < 4 && row >= 0 && row < 4 {
+			newType := row*4 + col
+			if newType != gateType[zoomGate] {
+				gateType[zoomGate] = newType
+				resetGateRuntime(zoomGate)
+				rebuildNets()
+				drawZoomCenterGate()
+				for p := 0; p < 4; p++ {
+					drawZoomPinPad(p)
+				}
+				drawZoomSlider()
+				drawZoomTypeGrid()
+			}
+		}
+	}
+}
+
+func main() {
+	rngState = 0x13572468
+	initTables()
+	for i := 0; i < 80; i++ {
+		scopeBuf[i] = 128
+	}
+
+	viewMode = VIEW_BOARD
+	zoomGate = 0
+	selPort = PIN_F
+	menuOpen = 0
+	kDragging = 0
+	audioMuted = 0
+	clearAllPatch()
+
+	audio_queue_start(SAMPLE_RATE)
+	drawBoardScreen()
+
+	for {
+		queued := pumpAudio()
+
+		if kDragging != 0 {
+			down, rx, ry := os_read_touch()
+			if down && viewMode == VIEW_ZOOM && ry >= 120 && ry <= 175 {
+				updateSliderFromX(rx)
+			} else if !down {
+				kDragging = 0
+			}
+		} else {
+			clicked, tx, ty := os_read_click()
+			if clicked {
+				if viewMode == VIEW_BOARD {
+					handleBoardClick(tx, ty)
+				} else {
+					handleZoomClick(tx, ty)
+				}
+			}
+		}
+
+		now := millis()
+		if now-lastLiveMs >= 80 && queued >= 600 {
+			lastLiveMs = now
+			if viewMode == VIEW_BOARD {
+				refreshBoardLeds()
+			} else {
+				refreshZoomLive()
+			}
+		}
+
+		if queued >= 1000 {
+			delay_ms(2)
+		} else {
+			yield()
+		}
+	}
+}

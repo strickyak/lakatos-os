@@ -328,6 +328,14 @@ static DRAM_ATTR volatile uint32_t gAudioRingRead       = 0;
 static DRAM_ATTR volatile uint32_t gAudioRingWrite      = 0;
 static DRAM_ATTR volatile uint8_t  gAudioLastDuty       = 0;
 static DRAM_ATTR volatile bool     gAudioHwTimerStarted = false;
+static constexpr uint32_t          kAudioQueueCap       = 4096u;
+static DRAM_ATTR uint16_t*         gAudioQueueBuf       = nullptr;
+static DRAM_ATTR volatile uint32_t gAudioQueueRead      = 0;
+static DRAM_ATTR volatile uint32_t gAudioQueueWrite     = 0;
+static DRAM_ATTR volatile uint16_t gAudioLastDuty10     = 512u;
+static DRAM_ATTR volatile uint16_t gAudioQueueRamp      = 16u;
+static DRAM_ATTR volatile uint32_t gAudioAlarmTicks     = 2560u;
+static DRAM_ATTR volatile bool     gAudioQueueMode      = false;
 static intr_handle_t               gAudioIsrHandle      = nullptr;
 static esp_timer_handle_t          gAudioMixerTimer     = nullptr;
 static volatile bool               gAudioActive         = false;
@@ -386,6 +394,31 @@ static void IRAM_ATTR __attribute__((noinline)) audioSampleIsr(void* arg) {
   TIMERG0.int_clr_timers.t1_int_clr = 1;
   TIMERG0.hw_timer[1].config.tx_alarm_en = 1;
 
+  if (gAudioQueueMode) {
+    uint32_t r = gAudioQueueRead;
+    uint16_t duty10 = gAudioLastDuty10;
+    uint16_t* qbuf = gAudioQueueBuf;
+    if (qbuf != nullptr && r != gAudioQueueWrite) {
+      duty10 = qbuf[r & (kAudioQueueCap - 1u)];
+      gAudioQueueRead = r + 1u;
+      gAudioLastDuty10 = duty10;
+    } else {
+      if (duty10 > 512u) duty10--;
+      else if (duty10 < 512u) duty10++;
+      gAudioLastDuty10 = duty10;
+    }
+    uint16_t ramp = gAudioQueueRamp;
+    if (ramp < 512u) {
+      duty10 = (uint16_t)(((uint32_t)duty10 * (uint32_t)ramp) >> 9);
+      ramp = (uint16_t)(ramp + 4u);
+      if (ramp > 512u) ramp = 512u;
+      gAudioQueueRamp = ramp;
+    }
+    LEDC.channel_group[0].channel[7].duty.val = (uint32_t)duty10 << 4;
+    LEDC.channel_group[0].channel[7].conf1.duty_start = 1;
+    return;
+  }
+
   uint32_t r = gAudioRingRead;
   uint8_t duty = gAudioLastDuty;
   if (r != gAudioRingWrite) {
@@ -416,7 +449,7 @@ static void audioMixerTimerCb(void* arg) {
     TIMERG0.hw_timer[1].loadlo.tx_load_lo = 0;
     TIMERG0.hw_timer[1].loadhi.tx_load_hi = 0;
     TIMERG0.hw_timer[1].load.tx_load = 1;
-    TIMERG0.hw_timer[1].alarmlo.tx_alarm_lo = 2560;  // 2560 / 40 MHz = 64.0 us (15,625 Hz)
+    TIMERG0.hw_timer[1].alarmlo.tx_alarm_lo = gAudioAlarmTicks;
     TIMERG0.hw_timer[1].alarmhi.tx_alarm_hi = 0;
     TIMERG0.int_clr_timers.t1_int_clr = 1;
     TIMERG0.int_ena_timers.t1_int_ena = 1;
@@ -428,6 +461,8 @@ static void audioMixerTimerCb(void* arg) {
     TIMERG0.hw_timer[1].config.tx_en = 1;
     gAudioHwTimerStarted = true;
   }
+
+  if (gAudioQueueMode) return;
 
   uint32_t w = gAudioRingWrite;
   while ((uint32_t)(w - gAudioRingRead) < 512u) {
@@ -581,6 +616,18 @@ static void api_audio_stop(void) {
   gAudioLastDuty = 0;
   gAudioDcBias = 0;
 
+  gAudioQueueMode = false;
+  uint16_t* oldQ = gAudioQueueBuf;
+  gAudioQueueBuf = nullptr;
+  gAudioQueueRead = 0;
+  gAudioQueueWrite = 0;
+  gAudioLastDuty10 = 512u;
+  gAudioQueueRamp = 16u;
+  gAudioAlarmTicks = 2560u;
+  if (oldQ) {
+    heap_caps_free(oldQ);
+  }
+
   LEDC.channel_group[0].channel[7].duty.val = 0;
   LEDC.channel_group[0].channel[7].conf0.sig_out_en = 0;
   LEDC.channel_group[0].channel[7].conf1.duty_start = 1;
@@ -728,6 +775,97 @@ void lakatosAudioSetVoice(int ch, const int8_t* pcm, uint32_t len,
                           uint32_t loopStart, uint32_t loopLen,
                           uint32_t stepFp16, uint8_t vol, bool resetPos) {
   api_audio_set_voice(ch, pcm, len, loopStart, loopLen, stepFp16, vol, resetPos);
+}
+
+bool lakatosAudioQueueStart(uint32_t rateHz) {
+  api_audio_stop();
+
+  if (rateHz == 0) rateHz = 16000u;
+  if (rateHz < 2000u) rateHz = 2000u;
+  if (rateHz > 32000u) rateHz = 32000u;
+
+  uint16_t* qbuf = (uint16_t*)heap_caps_malloc(
+      kAudioQueueCap * sizeof(uint16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (!qbuf) return false;
+  for (uint32_t i = 0; i < kAudioQueueCap; i++) {
+    qbuf[i] = 512u;
+  }
+
+  gAudioAlarmTicks = (40000000u + (rateHz >> 1)) / rateHz;
+  gAudioQueueBuf   = qbuf;
+  gAudioQueueRead  = 0;
+  gAudioQueueWrite = 0;
+  gAudioLastDuty10 = 512u;
+  gAudioQueueRamp  = 16u;
+  gAudioQueueMode  = true;
+
+  // Route GPIO 26 pad mux to digital IO_MUX (clear RTC_IO_PDAC2_MUX_SEL)
+  *(volatile uint32_t*)0x3FF48488u = (2u << 30);
+
+  // 10-bit LEDC high-speed PWM @ 39,062.5 Hz ultrasonic carrier (80 MHz / 1024 / 2)
+  ledc_timer_config_t timer_cfg = {};
+  timer_cfg.speed_mode      = LEDC_HIGH_SPEED_MODE;
+  timer_cfg.duty_resolution = LEDC_TIMER_10_BIT;
+  timer_cfg.timer_num       = LEDC_TIMER_3;
+  timer_cfg.freq_hz         = 39062;
+  timer_cfg.clk_cfg         = LEDC_AUTO_CLK;
+  ledc_timer_config(&timer_cfg);
+
+  ledc_channel_config_t ch_cfg = {};
+  ch_cfg.gpio_num   = 26;
+  ch_cfg.speed_mode = LEDC_HIGH_SPEED_MODE;
+  ch_cfg.channel    = LEDC_CHANNEL_7;
+  ch_cfg.intr_type  = LEDC_INTR_DISABLE;
+  ch_cfg.timer_sel  = LEDC_TIMER_3;
+  ch_cfg.duty       = 16;
+  ch_cfg.hpoint     = 0;
+  ledc_channel_config(&ch_cfg);
+  LEDC.channel_group[0].channel[7].conf0.sig_out_en = 1;
+
+  *(volatile uint32_t*)0x3FF49028u |= (3u << 10);
+  lakatosSetRgbLed(true, false, false, 0);
+
+  if (!gAudioMixerTimer) {
+    esp_timer_create_args_t targs = {};
+    targs.callback        = audioMixerTimerCb;
+    targs.arg             = nullptr;
+    targs.dispatch_method = ESP_TIMER_TASK;
+    targs.name            = "lak_audio";
+    esp_timer_create(&targs, &gAudioMixerTimer);
+  }
+
+  gAudioActive = true;
+  if (gAudioMixerTimer) {
+    esp_timer_start_periodic(gAudioMixerTimer, 4000);
+  }
+  return true;
+}
+
+int32_t lakatosAudioQueueSpace() {
+  if (!gAudioActive || !gAudioQueueMode || !gAudioQueueBuf) return 0;
+  uint32_t used = gAudioQueueWrite - gAudioQueueRead;
+  if (used >= kAudioQueueCap - 1u) return 0;
+  return (int32_t)((kAudioQueueCap - 1u) - used);
+}
+
+int32_t lakatosAudioQueueWriteBytesLE(const uint8_t* srcLE16, uint32_t sampleCount) {
+  if (!gAudioActive || !gAudioQueueMode || !gAudioQueueBuf || !srcLE16 || sampleCount == 0) {
+    return 0;
+  }
+  uint32_t space = (uint32_t)lakatosAudioQueueSpace();
+  uint32_t n = (sampleCount < space) ? sampleCount : space;
+  if (n == 0) return 0;
+
+  uint16_t* qbuf = gAudioQueueBuf;
+  uint32_t w = gAudioQueueWrite;
+  for (uint32_t i = 0; i < n; i++) {
+    uint16_t v = (uint16_t)srcLE16[2u * i] | ((uint16_t)srcLE16[2u * i + 1u] << 8);
+    uint16_t duty10 = (uint16_t)(16u + (((uint32_t)v * 991u) >> 16));
+    qbuf[(w + i) & (kAudioQueueCap - 1u)] = duty10;
+  }
+  __sync_synchronize();
+  gAudioQueueWrite = w + n;
+  return (int32_t)n;
 }
 
 // ---------------------------------------------------------------------------

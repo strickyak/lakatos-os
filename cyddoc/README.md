@@ -5,7 +5,7 @@ Welcome to the on-device **Lakatos** user guide.
 - [Using Lakatos](using/) - Home, corners, Wi-Fi & files
 - [Programming & Shell](langs/) - APL, TerseTalk, BASIC, Logo
 - [Tools & World Apps](tools/) - Calc, Graph, Paint, Croquet
-- [Music, Synth & Radio](audio/) - Piano, MOD, Radio & Ham
+- [Music, Synth & Radio](audio/) - Synth, Piano, MOD & Ham
 - [Games & Simulations](games/) - Rubik, 15-Puzzle & Arcade
 - [Deeper Topics](deeper/) - VFS, Tether & LGolf Internals
 

@@ -113,6 +113,12 @@ type VM struct {
 	WsRecvQueue        []string
 	KeyboardQueue      []string
 	StepHook           func(vm *VM, pc int, op byte)
+
+	AudioQueueActive      bool
+	AudioQueueRate        int
+	AudioQueuePending     int
+	AudioQueueLastDrainMs uint32
+	AudioQueueSamples     []uint16
 }
 
 func NewVM(lappOrLcod []byte) (*VM, error) {
@@ -1445,6 +1451,24 @@ func (vm *VM) pushScratchString(s string) {
 	vm.push(ln)
 }
 
+func (vm *VM) drainAudioQueue() {
+	if !vm.AudioQueueActive || vm.AudioQueueRate <= 0 {
+		return
+	}
+	elapsed := vm.VirtualMs - vm.AudioQueueLastDrainMs
+	if elapsed == 0 {
+		return
+	}
+	drained := (int(elapsed) * vm.AudioQueueRate) / 1000
+	if drained > 0 {
+		vm.AudioQueuePending -= drained
+		if vm.AudioQueuePending < 0 {
+			vm.AudioQueuePending = 0
+		}
+		vm.AudioQueueLastDrainMs = vm.VirtualMs
+	}
+}
+
 func (vm *VM) execSyscall(sysId byte) error {
 	switch sysId {
 	case SysExit:
@@ -2497,9 +2521,499 @@ func (vm *VM) execSyscall(sysId byte) error {
 		vm.ExitCode = 0
 		vm.Running = false
 	case SysAudioStart:
-		// Audio synth started (no-op in headless VM)
+		vm.AudioQueueActive = false
+		vm.AudioQueuePending = 0
 	case SysAudioStop:
-		// Audio synth stopped (no-op in headless VM)
+		vm.AudioQueueActive = false
+		vm.AudioQueuePending = 0
+	case SysAudioQueueStart:
+		rate, err := vm.pop()
+		if err != nil {
+			return err
+		}
+		r := int(int32(rate))
+		if r == 0 {
+			r = 16000
+		}
+		if r < 2000 {
+			r = 2000
+		}
+		if r > 32000 {
+			r = 32000
+		}
+		vm.AudioQueueActive = true
+		vm.AudioQueueRate = r
+		vm.AudioQueuePending = 0
+		vm.AudioQueueLastDrainMs = vm.VirtualMs
+		vm.push(1)
+	case SysAudioQueueSpace:
+		vm.drainAudioQueue()
+		if !vm.AudioQueueActive {
+			vm.push(0)
+			return nil
+		}
+		const qCap = 4095
+		space := qCap - vm.AudioQueuePending
+		if space < 0 {
+			space = 0
+		}
+		vm.push(uint32(space))
+	case SysAudioQueueWrite:
+		ln, _ := vm.pop()
+		_, _ = vm.pop() // cap
+		bs, err := vm.pop()
+		if err != nil {
+			return err
+		}
+		iln := int(int32(ln))
+		if iln <= 0 || !vm.AudioQueueActive {
+			vm.push(0)
+			return nil
+		}
+		if iln > 65536 {
+			return fmt.Errorf("audio_queue_write count %d exceeds limit", iln)
+		}
+		if err := vm.checkAddr(bs, iln*2); err != nil {
+			return err
+		}
+		vm.drainAudioQueue()
+		const qCap = 4095
+		space := qCap - vm.AudioQueuePending
+		if space < 0 {
+			space = 0
+		}
+		n := iln
+		if n > space {
+			n = space
+		}
+		for i := 0; i < n; i++ {
+			off := int(bs) + i*2
+			v := binary.LittleEndian.Uint16(vm.Memory[off : off+2])
+			if len(vm.AudioQueueSamples) < 65536 {
+				vm.AudioQueueSamples = append(vm.AudioQueueSamples, v)
+			}
+		}
+		vm.AudioQueuePending += n
+		vm.push(uint32(n))
+	case SysSynthGateBlock:
+		countU, _ := vm.pop()
+		packed, _ := vm.pop()
+		echoAddr, _ := vm.pop()
+		tabAddr, _ := vm.pop()
+		stAddr, err := vm.pop()
+		if err != nil {
+			return err
+		}
+		cnt := int(int32(countU))
+		if cnt <= 0 || cnt > 128 {
+			return nil
+		}
+		if err := vm.checkAddr(stAddr, 32); err != nil {
+			return err
+		}
+		if err := vm.checkAddr(tabAddr, 24); err != nil {
+			return err
+		}
+		if err := vm.checkAddr(echoAddr, 512); err != nil {
+			return err
+		}
+		vcoAddr := binary.LittleEndian.Uint32(vm.Memory[tabAddr : tabAddr+4])
+		sinAddr := binary.LittleEndian.Uint32(vm.Memory[tabAddr+4 : tabAddr+8])
+		vcfAddr := binary.LittleEndian.Uint32(vm.Memory[tabAddr+8 : tabAddr+12])
+		jesuAddr := binary.LittleEndian.Uint32(vm.Memory[tabAddr+12 : tabAddr+16])
+		waveAddr := binary.LittleEndian.Uint32(vm.Memory[tabAddr+16 : tabAddr+20])
+		rng := int32(binary.LittleEndian.Uint32(vm.Memory[tabAddr+20 : tabAddr+24]))
+		if err := vm.checkAddr(vcoAddr, 769*4); err != nil {
+			return err
+		}
+		if err := vm.checkAddr(sinAddr, 256*2); err != nil {
+			return err
+		}
+		if err := vm.checkAddr(vcfAddr, 256*4); err != nil {
+			return err
+		}
+		if err := vm.checkAddr(jesuAddr, 72*2); err != nil {
+			return err
+		}
+		if err := vm.checkAddr(waveAddr, 6656*2); err != nil {
+			return err
+		}
+		sASlot := packed & 0xFF
+		sBSlot := (packed >> 8) & 0xFF
+		dFSlot := (packed >> 16) & 0xFF
+		dLSlot := (packed >> 24) & 0xFF
+		if sASlot >= 52 || sBSlot >= 52 || dFSlot >= 52 || dLSlot >= 52 {
+			return fmt.Errorf("synth_gate_block slot out of range")
+		}
+		strideBytes := cnt * 2
+		srcABase := int(waveAddr) + int(sASlot)*strideBytes
+		srcBBase := int(waveAddr) + int(sBSlot)*strideBytes
+		dstFBase := int(waveAddr) + int(dFSlot)*strideBytes
+		dstLBase := int(waveAddr) + int(dLSlot)*strideBytes
+
+		gt := int32(binary.LittleEndian.Uint32(vm.Memory[stAddr : stAddr+4]))
+		k := int32(binary.LittleEndian.Uint32(vm.Memory[stAddr+4 : stAddr+8]))
+		flags := int32(binary.LittleEndian.Uint32(vm.Memory[stAddr+8 : stAddr+12]))
+		ph := int32(binary.LittleEndian.Uint32(vm.Memory[stAddr+12 : stAddr+16]))
+		s1 := int32(binary.LittleEndian.Uint32(vm.Memory[stAddr+16 : stAddr+20]))
+		s2 := int32(binary.LittleEndian.Uint32(vm.Memory[stAddr+20 : stAddr+24]))
+		outF := int32(binary.LittleEndian.Uint32(vm.Memory[stAddr+24 : stAddr+28]))
+		outL := int32(binary.LittleEndian.Uint32(vm.Memory[stAddr+28 : stAddr+32]))
+		needL := (flags & 1) != 0
+		bPatched := (flags & 2) != 0
+		if rng == 0 {
+			rng = 0x5A3C9E71
+		}
+		const kMidV = int32(32768)
+		const kMaxV = int32(65535)
+		rdVco := func(i int32) int32 {
+			off := int(vcoAddr) + int(i)*4
+			return int32(binary.LittleEndian.Uint32(vm.Memory[off : off+4]))
+		}
+		rdVcf := func(i int32) int32 {
+			off := int(vcfAddr) + int(i)*4
+			return int32(binary.LittleEndian.Uint32(vm.Memory[off : off+4]))
+		}
+
+		for s := 0; s < cnt; s++ {
+			inA := int32(binary.LittleEndian.Uint16(vm.Memory[srcABase+s*2 : srcABase+s*2+2]))
+			inB := int32(binary.LittleEndian.Uint16(vm.Memory[srcBBase+s*2 : srcBBase+s*2+2]))
+
+			switch gt {
+			case 1, 2, 3, 4:
+				sum := inA + inB + k
+				if gt == 4 {
+					sum = inA + kMidV + k
+				}
+				if sum < 0 {
+					sum = 0
+				} else if sum > 196607 {
+					sum = 196607
+				}
+				vIdx := sum >> 8
+				d0 := rdVco(vIdx)
+				d1 := rdVco(vIdx + 1)
+				ph = (ph + d0 + (((d1 - d0) * (sum & 255)) >> 8)) & 0xFFFFFF
+				if gt == 1 {
+					sOff := int(sinAddr) + int((ph>>16)&255)*2
+					outF = int32(binary.LittleEndian.Uint16(vm.Memory[sOff : sOff+2]))
+					if (ph & 0x800000) == 0 {
+						outL = kMaxV
+					} else {
+						outL = 0
+					}
+				} else if gt == 2 {
+					p16 := ph >> 8
+					if p16 < kMidV {
+						outF = p16 << 1
+						outL = kMaxV
+					} else {
+						outF = (kMaxV - p16) << 1
+						outL = 0
+					}
+				} else if gt == 3 {
+					outF = ph >> 8
+					if (ph & 0x800000) != 0 {
+						outL = kMaxV
+					} else {
+						outL = 0
+					}
+				} else {
+					pw := 3276 + ((inB * 58980) >> 16)
+					p16 := ph >> 8
+					if p16 < pw {
+						outF = kMaxV
+					} else {
+						outF = 0
+					}
+					if p16 < 8192 {
+						outL = kMaxV
+					} else {
+						outL = 0
+					}
+				}
+			case 5:
+				rate := inB + k - kMidV
+				if rate < 0 {
+					rate = 0
+				} else if rate > kMaxV {
+					rate = kMaxV
+				}
+				trig := false
+				if rate >= 63500 {
+					trig = true
+				} else {
+					ph += rdVco((rate * 660) >> 16)
+					if ph >= 0x1000000 {
+						ph &= 0xFFFFFF
+						trig = true
+					}
+				}
+				if trig {
+					rng ^= (rng << 13)
+					rng ^= ((rng >> 17) & 0x7FFF)
+					rng ^= (rng << 5)
+					s1 = rng & 0xFFFF
+					if s1 > 58980 {
+						outL = kMaxV
+					} else {
+						outL = 0
+					}
+				}
+				outF = s1
+			case 6, 7:
+				x := (inA - kMidV) >> 1
+				cv := (inB + k - kMidV) >> 8
+				if cv < 0 {
+					cv = 0
+				} else if cv > 255 {
+					cv = 255
+				}
+				f := rdVcf(cv)
+				q := int32(13500)
+				if gt == 7 {
+					q = 7200
+				}
+				for h := 0; h < 2; h++ {
+					s1 += (f * s2) >> 15
+					high := x - s1 - ((q * s2) >> 15)
+					s2 += (f * high) >> 15
+				}
+				if s2 > 32767 {
+					s2 = 32767
+				} else if s2 < -32767 {
+					s2 = -32767
+				}
+				if s1 > 32767 {
+					s1 = 32767
+				} else if s1 < -32767 {
+					s1 = -32767
+				}
+				if gt == 6 {
+					outF = kMidV + (s1 << 1)
+				} else {
+					outF = kMidV + (s2 << 1)
+				}
+				if outF < 0 {
+					outF = 0
+				} else if outF > kMaxV {
+					outF = kMaxV
+				}
+				if outF > kMidV {
+					outL = kMaxV
+				} else {
+					outL = 0
+				}
+			case 8:
+				sig := inA - kMidV
+				gain := inB + k - kMidV
+				if gain < 0 {
+					gain = 0
+				} else if gain > kMaxV {
+					gain = kMaxV
+				}
+				outF = kMidV + ((sig * gain) >> 16)
+				if outF < 0 {
+					outF = 0
+				} else if outF > kMaxV {
+					outF = kMaxV
+				}
+				if gain > kMidV && sig > 0 {
+					outL = kMaxV
+				} else {
+					outL = 0
+				}
+			case 9:
+				sigA := inA - kMidV
+				sigB := (inB - kMidV) + ((k - kMidV) >> 1)
+				outF = kMidV + ((sigA * sigB) >> 15)
+				if outF < 0 {
+					outF = 0
+				} else if outF > kMaxV {
+					outF = kMaxV
+				}
+				if outF > kMidV {
+					outL = kMaxV
+				} else {
+					outL = 0
+				}
+			case 10:
+				spdCv := (inA + k - kMidV) >> 8
+				if spdCv < 0 {
+					spdCv = 0
+				} else if spdCv > 255 {
+					spdCv = 255
+				}
+				rate := rdVcf(spdCv)
+				atkStep := 550 + (rate * 5)
+				decStep := 140 + rate
+				if inB > 34000 {
+					if s2 == 0 {
+						s2 = 1
+					}
+					if s2 == 1 {
+						s1 += atkStep
+						if s1 >= 16776960 {
+							s1 = 16776960
+							s2 = 2
+						}
+					} else if s1 > 7549632 {
+						s1 -= decStep
+						if s1 < 7549632 {
+							s1 = 7549632
+						}
+					}
+				} else {
+					s2 = 0
+					if s1 > 0 {
+						s1 -= (decStep << 1)
+						if s1 < 0 {
+							s1 = 0
+						}
+					}
+				}
+				outF = s1 >> 8
+				if s2 == 1 {
+					outL = kMaxV
+				} else {
+					outL = 0
+				}
+			case 11:
+				cv := (inB + k - kMidV) >> 8
+				if cv < 0 {
+					cv = 0
+				} else if cv > 255 {
+					cv = 255
+				}
+				maxD := 2 + (rdVcf(cv) >> 3)
+				outL = 0
+				if inA > s1+maxD {
+					s1 += maxD
+					outL = kMaxV
+				} else if inA < s1-maxD {
+					s1 -= maxD
+					outL = kMaxV
+				} else {
+					s1 = inA
+				}
+				outF = s1
+			case 12:
+				if bPatched {
+					if k < kMidV {
+						curHi := int32(0)
+						if inB >= (24000 + (k >> 2)) {
+							curHi = 1
+						}
+						if curHi != 0 && s2 == 0 {
+							s1 = inA
+						}
+						s2 = curHi
+						if curHi == 0 {
+							outL = kMaxV
+						} else {
+							outL = 0
+						}
+					} else {
+						if inB+(k-kMidV) >= 36000 {
+							s1 = inA
+							outL = 0
+						} else {
+							outL = kMaxV
+						}
+					}
+				} else {
+					ph += rdVco((k * 540) >> 16)
+					if ph >= 0x1000000 {
+						ph &= 0xFFFFFF
+						s1 = inA
+						if outL == 0 {
+							outL = kMaxV
+						} else {
+							outL = 0
+						}
+					}
+				}
+				outF = s1
+			case 13:
+				spd := inB + k - kMidV
+				if spd < 0 {
+					spd = 0
+				} else if spd > kMaxV {
+					spd = kMaxV
+				}
+				div := 1 + ((kMaxV - spd) >> 11)
+				s2++
+				if s2 >= div {
+					s2 = 0
+					p := int(s1 & 511)
+					old := int32(vm.Memory[int(echoAddr)+p]) << 8
+					outF = (inA + old) >> 1
+					vm.Memory[int(echoAddr)+p] = byte(outF >> 8)
+					p = (p + 1) & 511
+					s1 = int32(p)
+					if p < 64 {
+						outL = kMaxV
+					} else {
+						outL = 0
+					}
+				}
+			case 14:
+				spd := inB + k - kMidV
+				if spd < 0 {
+					spd = 0
+				} else if spd > kMaxV {
+					spd = kMaxV
+				}
+				ph += rdVco((spd * 380) >> 16)
+				if ph >= 0x1000000 {
+					ph &= 0xFFFFFF
+					s1++
+					if s1 >= 72 {
+						s1 = 0
+					}
+				}
+				if s1 < 0 || s1 >= 72 {
+					s1 = 0
+				}
+				jOff := int(jesuAddr) + int(s1)*2
+				noteV := int32(binary.LittleEndian.Uint16(vm.Memory[jOff : jOff+2]))
+				outF = noteV + (inA - kMidV)
+				if outF < 0 {
+					outF = 0
+				} else if outF > kMaxV {
+					outF = kMaxV
+				}
+				if ph < 0xD00000 {
+					outL = kMaxV
+				} else {
+					outL = 0
+				}
+			case 15:
+				outF = inA + (((inB - kMidV) * (k - kMidV)) >> 14)
+				if outF < 0 {
+					outF = 0
+				} else if outF > kMaxV {
+					outF = kMaxV
+				}
+				if inA > inB {
+					outL = kMaxV
+				} else {
+					outL = 0
+				}
+			}
+
+			binary.LittleEndian.PutUint16(vm.Memory[dstFBase+s*2:dstFBase+s*2+2], uint16(outF))
+			if needL {
+				binary.LittleEndian.PutUint16(vm.Memory[dstLBase+s*2:dstLBase+s*2+2], uint16(outL))
+			}
+		}
+
+		binary.LittleEndian.PutUint32(vm.Memory[stAddr+12:stAddr+16], uint32(ph))
+		binary.LittleEndian.PutUint32(vm.Memory[stAddr+16:stAddr+20], uint32(s1))
+		binary.LittleEndian.PutUint32(vm.Memory[stAddr+20:stAddr+24], uint32(s2))
+		binary.LittleEndian.PutUint32(vm.Memory[stAddr+24:stAddr+28], uint32(outF))
+		binary.LittleEndian.PutUint32(vm.Memory[stAddr+28:stAddr+32], uint32(outL))
+		binary.LittleEndian.PutUint32(vm.Memory[tabAddr+20:tabAddr+24], uint32(rng))
 	case SysAudioSetVoice:
 		_, _ = vm.pop() // resetPos
 		_, _ = vm.pop() // vol

@@ -3855,6 +3855,26 @@ func (c *Compiler) compileCall(name string, line int) (TypeDesc, error) {
 	case "audio_stop", "os_audio_stop":
 		c.emitOp("SYSCALL", "SYS_AUDIO_STOP")
 		return VoidType, nil
+	case "audio_queue_start", "os_audio_queue_start":
+		if len(argTypes) == 0 {
+			c.emitPushInt(16000)
+		}
+		c.emitOp("SYSCALL", "SYS_AUDIO_QUEUE_START")
+		return ScalarInt, nil
+	case "audio_queue_space", "os_audio_queue_space", "audio_queue_avail", "os_audio_queue_avail":
+		c.emitOp("SYSCALL", "SYS_AUDIO_QUEUE_SPACE")
+		return ScalarInt, nil
+	case "audio_queue_write", "os_audio_queue_write":
+		if len(argTypes) == 2 && argTypes[0].Kind != "slice" {
+			// 2-arg form: audio_queue_write(bufAddr, sampleCount) -> 3-word slice (base, len, len)
+			c.emitOp("DUP")
+			c.emitOp("SLICE_NEW")
+		}
+		c.emitOp("SYSCALL", "SYS_AUDIO_QUEUE_WRITE")
+		return ScalarInt, nil
+	case "synth_gate_block", "os_synth_gate_block":
+		c.emitOp("SYSCALL", "SYS_SYNTH_GATE_BLOCK")
+		return VoidType, nil
 	case "audio_set_voice", "os_audio_set_voice", "audio_tone", "os_audio_tone":
 		if len(argTypes) == 5 {
 			// 5-arg built-in waveform convenience form:

@@ -273,9 +273,13 @@ const (
 	SysSetCornerSize  = byte(0x57) // (size -- )
 	SysGetAppArg      = byte(0x58) // (bufAddr maxLen -- len)
 	SysRunSubApp      = byte(0x59) // (nameOrPathSlice argSlice -- exitCode)
-	SysCommonSize     = byte(0x5A) // ( -- size)
-	SysCommonRead     = byte(0x5B) // (off dstAddr len -- bytesRead)
-	SysCommonWrite    = byte(0x5C) // (off srcAddr len -- bytesWritten)
+	SysCommonSize      = byte(0x5A) // ( -- size)
+	SysCommonRead      = byte(0x5B) // (off dstAddr len -- bytesRead)
+	SysCommonWrite     = byte(0x5C) // (off srcAddr len -- bytesWritten)
+	SysAudioQueueStart = byte(0x5D) // (rateHz -- ok)
+	SysAudioQueueSpace = byte(0x5E) // ( -- freeSamples)
+	SysAudioQueueWrite = byte(0x5F) // (u16Slice -- writtenSamples)
+	SysSynthGateBlock  = byte(0x60) // (stAddr tablesAddr echoAddr packedSlots count -- )
 )
 
 type ArgType string
@@ -501,6 +505,10 @@ var SyscallByName = map[string]byte{
 	"SYS_COMMON_SIZE":         SysCommonSize,
 	"SYS_COMMON_READ":         SysCommonRead,
 	"SYS_COMMON_WRITE":        SysCommonWrite,
+	"SYS_AUDIO_QUEUE_START":   SysAudioQueueStart,
+	"SYS_AUDIO_QUEUE_SPACE":   SysAudioQueueSpace,
+	"SYS_AUDIO_QUEUE_WRITE":   SysAudioQueueWrite,
+	"SYS_SYNTH_GATE_BLOCK":    SysSynthGateBlock,
 	"SYS_READ_TOUCH":         SysReadTouch,
 	"SYS_READ_CLICK":         SysReadClick,
 	"SYS_READ_TOUCH_RAW":     SysReadTouchRaw,

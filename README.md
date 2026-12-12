@@ -26,7 +26,7 @@ Optional, if you are going to write more apps, a Micro SD card, 32GB or less (16
 ```bash
 make push           # Build all .lapp apps + native.bin, flash Lakatos OS, and push apps to /sd/apps/
 make lakatos        # Build .lapp apps + native.bin, compile & upload Lakatos OS firmware
-make apps           # Compile LGolf (.lgolf) apps and 6-headed native.bin into build/apps/
+make apps           # Compile LGolf (.lgolf) apps, .sapp subapps, and 8-headed native.bin into build/
 make lakat          # Build ./build/lakat (compiler, assembler, disassembler, emulator, pusher, tether)
 make web-installer  # Build self-contained WebSerial installer bundle in build/web-installer/
 make monitor        # Open 115200-baud serial monitor
@@ -43,8 +43,8 @@ Firmware, **Lakatos OS / LCode** 32-bit bytecode runtime, **LGolf** compiler too
 - [`src/lakatos/lakatos_main.cpp`](file:///home/strick/github.com/strickyak/yak-cyd/src/lakatos/lakatos_main.cpp) — Lakatos OS graphical shell, file browser across `/flash`, `/sd`, and `/net`, Storage & About screens, Core 0 5 ms XPT2046 touchscreen scanner with top-left corner exit, and serial `@FUSE` protocol handler.
 - [`src/lakatos/lakatos_config.cpp`](file:///home/strick/github.com/strickyak/yak-cyd/src/lakatos/lakatos_config.cpp) — Persistent NVS configuration (`cyd_cfg` & `cyd_cal`): 3-tap touch calibration, Wi-Fi scanner, stylus keyboard, airport/timezone/NTP, device name + serial number, and Superhighway URL/password.
 - [`src/lakatos/lakatos_vfs.cpp`](file:///home/strick/github.com/strickyak/yak-cyd/src/lakatos/lakatos_vfs.cpp) — Unified VFS mounting `/flash` (`LittleFS`), `/sd` (`MicroSD`), and `/net` (Wi-Fi HTTP Superhighway client + HTTP/WebSocket bidirectional stream API and Core 0 background file prefetcher).
-- [`src/lakatos/lakatos_loader.cpp`](file:///home/strick/github.com/strickyak/yak-cyd/src/lakatos/lakatos_loader.cpp) — Fixed-address native `app_slot` loader (verifying SHA-256 against the `app_slot` partition to avoid redundant flash writes), transparent `.zip` deflate stream reader, and Core 0 16-voice `15,625 Hz` audio synthesizer & sample mixer on GPIO 26.
-- [`src/lakatos/lakatos_lcode_vm.cpp`](file:///home/strick/github.com/strickyak/yak-cyd/src/lakatos/lakatos_lcode_vm.cpp) — Resident 32-bit **LCode** bytecode virtual machine with IEEE-754 `float32` support, coalescing `malloc`/`free` heap, and `OpSYSCALL` bridge, executing `.lapp` binaries directly in RAM with zero Flash wear.
+- [`src/lakatos/lakatos_loader.cpp`](file:///home/strick/github.com/strickyak/yak-cyd/src/lakatos/lakatos_loader.cpp) — Fixed-address native `app_slot` loader (verifying SHA-256 against the `app_slot` partition to avoid redundant flash writes), transparent `.zip` deflate stream reader, and Core 0 audio engine on GPIO 26 (16-voice `15,625 Hz` wavetable/PCM mixer plus `16,000 Hz` 10-bit PWM `uint16` voltage-queue streaming).
+- [`src/lakatos/lakatos_lcode_vm.cpp`](file:///home/strick/github.com/strickyak/yak-cyd/src/lakatos/lakatos_lcode_vm.cpp) — Resident 32-bit **LCode** bytecode virtual machine with IEEE-754 `float32` support, coalescing `malloc`/`free` heap, nested `.sapp` subapp execution + `4 KB` Common Buffer IPC, and `OpSYSCALL` bridge, executing `.lapp` binaries directly in RAM with zero Flash wear.
 - [`src/lakatos/lakatos_png.cpp`](file:///home/strick/github.com/strickyak/yak-cyd/src/lakatos/lakatos_png.cpp) & [`src/lakatos/lakatos_jpg.cpp`](file:///home/strick/github.com/strickyak/yak-cyd/src/lakatos/lakatos_jpg.cpp) — Streaming PNG and ROM `tjpgd` JPEG decoders/renderers plus 4-bit indexed palette rendering and PNG saving.
 
 ### Go Toolchain (`cmd/lakat/`, `pkg/lakat/`)
@@ -62,7 +62,11 @@ Firmware, **Lakatos OS / LCode** 32-bit bytecode runtime, **LGolf** compiler too
 
 RAM-resident `.lapp` apps compiled from **LGolf** (a Go-like language targeting the 32-bit LCode VM):
 
+- [`apps/synth/synth.lgolf`](file:///home/strick/github.com/strickyak/yak-cyd/apps/synth/synth.lgolf) — **Modular Synth**: 1960s-style 12-gate analog modular synthesizer streaming `uint16` control/audio voltages to the `16,000 Hz` 10-bit PWM speaker queue, with `A`/`B` inputs (`0%`/`50%`/`100%` rails), `F`/`L` outputs, `K` slider, 15 gate types (VCO/VFO `SIN`/`TRI`/`RAMP`/`PULS`, `NOIS`, 2× oversampled Chamberlin SVF `VCF`/`BPF`, `VCA`, `RING`, `ENV`, `SLEW`, `HOLD`, `ECHO`, `SEQ`, `MIX`), multi-output averaging, cyclic feedback nets, and lazy evaluation from `[LISTEN]`.
 - [`apps/wind/wind.lgolf`](file:///home/strick/github.com/strickyak/yak-cyd/apps/wind/wind.lgolf) — **Wind Chimes**: Polyphonic sine-wave wind chimes with selectable **E Min Pentatonic (Just)** (`E3..E6`), **G Maj Pentatonic (Just)** (`G3..G6`), and **Diminished** (`G3..G6` even-tempered) scales, 5.2s ADSR envelopes, Poisson arrival timing, interactive chime tubes, and `PACE` / `VOL` (`0..11`) sliders.
+- [`apps/doc/doc.lgolf`](file:///home/strick/github.com/strickyak/yak-cyd/apps/doc/doc.lgolf) — **Documentation Viewer**: On-device hypertext Markdown browser for [`cyddoc/`](file:///home/strick/github.com/strickyak/yak-cyd/cyddoc/README.md) with hard/soft links, breadcrumbs, 16-deep Back history, scrollbar, and color themes.
+- [`apps/apl/apl.lgolf`](file:///home/strick/github.com/strickyak/yak-cyd/apps/apl/apl.lgolf), [`apps/basic/basic.lgolf`](file:///home/strick/github.com/strickyak/yak-cyd/apps/basic/basic.lgolf), [`apps/logo/logo.lgolf`](file:///home/strick/github.com/strickyak/yak-cyd/apps/logo/logo.lgolf), & [`apps/shell/shell.lgolf`](file:///home/strick/github.com/strickyak/yak-cyd/apps/shell/shell.lgolf) — **On-Device Languages & Shell**: IBM-style 0-origin integer APL with custom glyph keypad & workspaces, Dartmouth/micro BASIC, Turtle Graphics Logo, and Unix-like shell with globbing and `.sapp` subcommands (`ls`, `cp`, `mv`, `rm`).
+- [`apps/calc/calc.lgolf`](file:///home/strick/github.com/strickyak/yak-cyd/apps/calc/calc.lgolf), [`apps/graph/graph.lgolf`](file:///home/strick/github.com/strickyak/yak-cyd/apps/graph/graph.lgolf), [`apps/sunclock/sunclock.lgolf`](file:///home/strick/github.com/strickyak/yak-cyd/apps/sunclock/sunclock.lgolf), [`apps/chat/chat.lgolf`](file:///home/strick/github.com/strickyak/yak-cyd/apps/chat/chat.lgolf), [`apps/croquet/croquet.lgolf`](file:///home/strick/github.com/strickyak/yak-cyd/apps/croquet/croquet.lgolf), & [`apps/dice-3d/dice-3d.lgolf`](file:///home/strick/github.com/strickyak/yak-cyd/apps/dice-3d/dice-3d.lgolf) — **Tools & Network Worlds**: Scientific/RPN calculator, function plotter, World Sun Clock, Superhighway WebSocket chat, multiplayer 3D Croquet world, and 3D physics dice roller.
 - [`apps/life/life.lgolf`](file:///home/strick/github.com/strickyak/yak-cyd/apps/life/life.lgolf) — **Conway's Life**: Toroidal cellular automaton (`2,382` bytes compiled `.lapp`, also embedded in ROM seed).
 - [`apps/gallery/gallery.lgolf`](file:///home/strick/github.com/strickyak/yak-cyd/apps/gallery/gallery.lgolf) — **Gallery Viewer**: Full-screen PNG/JPEG slideshow viewer across `/sd`, `/flash`, and `/net` with Core 0 background prefetching.
 - [`apps/weather/weather.lgolf`](file:///home/strick/github.com/strickyak/yak-cyd/apps/weather/weather.lgolf) — **NOAA Weather**: Live NOAA Aviation Weather METAR viewer with local caching.
@@ -82,9 +86,9 @@ RAM-resident `.lapp` apps compiled from **LGolf** (a Go-like language targeting 
 
 ---
 
-## 3. 6-Headed Native App Bundle (`build/apps/native.bin`)
+## 3. 8-Headed Native App Bundle (`build/apps/native.bin`)
 
-Built by [`tools/build_lapp.py`](file:///home/strick/github.com/strickyak/yak-cyd/tools/build_lapp.py) and linked with [`ld/lakatos_app.ld`](file:///home/strick/github.com/strickyak/yak-cyd/ld/lakatos_app.ld) into a single `native.bin` (`~140 KB`, `17.8%` of the `768 KB` `app_slot` partition) with overlaid per-app `.bss` sections in the `32 KB` `app_ram` arena. Tiny ~210-byte `.lapp` launcher stubs call `join_native("native.bin", "<app>")`, so switching between any of the 6 native apps verifies the existing SHA-256 in `app_slot` and launches instantaneously with **zero flash wear**:
+Built by [`tools/build_lapp.py`](file:///home/strick/github.com/strickyak/yak-cyd/tools/build_lapp.py) and linked with [`ld/lakatos_app.ld`](file:///home/strick/github.com/strickyak/yak-cyd/ld/lakatos_app.ld) into a single `native.bin` (`~186 KB` in the `192 KB` `app_slot` partition) with overlaid per-app `.bss` sections in the `32 KB` `app_ram` arena. Tiny ~210-byte `.lapp` launcher stubs call `join_native("native.bin", "<app>")`, so switching between any of the 8 native apps verifies the existing SHA-256 in `app_slot` and launches instantaneously with **zero flash wear**:
 
 1. [`apps/piano/`](file:///home/strick/github.com/strickyak/yak-cyd/apps/piano/piano.cpp) (`piano.lapp`) — **Piano**: Polyphonic touch keyboard with selectable instrument waveforms and envelopes.
 2. [`apps/modtrack/`](file:///home/strick/github.com/strickyak/yak-cyd/apps/modtrack/modtrack.cpp) (`modtrack.lapp`) — **MOD Tracker**: 4-channel Amiga ProTracker (`.mod` / `.mod.zip`) player and live pattern view.
@@ -92,6 +96,8 @@ Built by [`tools/build_lapp.py`](file:///home/strick/github.com/strickyak/yak-cy
 4. [`apps/radio/`](file:///home/strick/github.com/strickyak/yak-cyd/apps/radio/radio.cpp) (`radio.lapp`) — **Radio**: Internet MP3 streaming radio player (`minimp3` decoder) with real-time spectrum and waveform scope.
 5. [`apps/ham/`](file:///home/strick/github.com/strickyak/yak-cyd/apps/ham/ham.cpp) (`ham.lapp`) — **Ham SDR**: KiwiSDR HF receiver (`sybil.yak.net:8073`) over WebSocket with 4:1 IMA-ADPCM audio decompression, **75m / 40m / 20m** band buttons (`LSB` / `USB` / `AM`), `1 kHz` frequency slider + `±1 kHz` step buttons, and live dBm S-Meter.
 6. [`apps/smallertalk/`](file:///home/strick/github.com/strickyak/yak-cyd/apps/smallertalk/app_main.cpp) (`smallertalk.lapp`) — **SmallerTalk-80**: Smalltalk-80 bytecode VM, compiler, `ST80` image snapshot loader/saver, and windowed Class Browser + Workspace + Transcript GUI.
+7. [`apps/tersetalk/`](file:///home/strick/github.com/strickyak/yak-cyd/apps/tersetalk/tersetalk_cyd.cpp) (`tersetalk.lapp`) — **TerseTalk**: Single-precision `float32` Smalltalk-inspired live object environment and canvas scripting system with `/sd/tersetalk/prelude.tt`.
+8. [`apps/ambient/`](file:///home/strick/github.com/strickyak/yak-cyd/apps/ambient/ambient_cyd.cpp) (`ambient.lapp`) — **Ambient Frame**: Idle photo gallery & `.sapp` visual subapp host.
 
 ---
 

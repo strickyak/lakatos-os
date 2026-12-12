@@ -250,6 +250,10 @@ enum LCodeSyscall : uint8_t {
   SysCommonSize     = 0x5A,
   SysCommonRead     = 0x5B,
   SysCommonWrite    = 0x5C,
+  SysAudioQueueStart = 0x5D,
+  SysAudioQueueSpace = 0x5E,
+  SysAudioQueueWrite = 0x5F,
+  SysSynthGateBlock  = 0x60,
 };
 
 static constexpr uint32_t kCommonBufSize = 4096u;
@@ -1342,6 +1346,298 @@ struct LCodeVM {
         }
         return push((uint32_t)(int32_t)rc);
       }
+      case SysAudioQueueStart: {
+        uint32_t rateHz = 0;
+        if (!pop(rateHz)) return false;
+        return push(lakatosAudioQueueStart(rateHz) ? 1u : 0u);
+      }
+      case SysAudioQueueSpace:
+        return push((uint32_t)lakatosAudioQueueSpace());
+      case SysAudioQueueWrite: {
+        uint32_t ln = 0, cp = 0, bs = 0;
+        if (!pop(ln) || !pop(cp) || !pop(bs)) return false;
+        (void)cp;
+        int32_t iln = (int32_t)ln;
+        if (iln <= 0) return push(0);
+        if ((uint32_t)iln > 65536u || !checkAddr(bs, (uint32_t)iln * 2u)) return false;
+        int32_t wrote = lakatosAudioQueueWriteBytesLE(mem + bs, (uint32_t)iln);
+        return push((uint32_t)wrote);
+      }
+      case SysSynthGateBlock: {
+        uint32_t countU = 0, packed = 0, echoAddr = 0, tabAddr = 0, stAddr = 0;
+        if (!pop(countU) || !pop(packed) || !pop(echoAddr) || !pop(tabAddr) || !pop(stAddr)) {
+          return false;
+        }
+        int32_t cnt = (int32_t)countU;
+        if (cnt <= 0 || cnt > 128) return true;
+        if (!checkAddr(stAddr, 32u) || !checkAddr(tabAddr, 24u) || !checkAddr(echoAddr, 512u)) {
+          return false;
+        }
+        uint32_t vcoAddr  = readU32LE(mem + tabAddr + 0u);
+        uint32_t sinAddr  = readU32LE(mem + tabAddr + 4u);
+        uint32_t vcfAddr  = readU32LE(mem + tabAddr + 8u);
+        uint32_t jesuAddr = readU32LE(mem + tabAddr + 12u);
+        uint32_t waveAddr = readU32LE(mem + tabAddr + 16u);
+        int32_t  rng      = (int32_t)readU32LE(mem + tabAddr + 20u);
+        if (!checkAddr(vcoAddr, 769u * 4u) || !checkAddr(sinAddr, 256u * 2u) ||
+            !checkAddr(vcfAddr, 256u * 4u) || !checkAddr(jesuAddr, 72u * 2u) ||
+            !checkAddr(waveAddr, 6656u * 2u)) {
+          return false;
+        }
+        uint32_t sASlot = packed & 0xFFu;
+        uint32_t sBSlot = (packed >> 8) & 0xFFu;
+        uint32_t dFSlot = (packed >> 16) & 0xFFu;
+        uint32_t dLSlot = (packed >> 24) & 0xFFu;
+        if (sASlot >= 52u || sBSlot >= 52u || dFSlot >= 52u || dLSlot >= 52u) return false;
+
+        uint32_t strideBytes = (uint32_t)cnt * 2u;
+        uint8_t* srcAPtr = mem + waveAddr + sASlot * strideBytes;
+        uint8_t* srcBPtr = mem + waveAddr + sBSlot * strideBytes;
+        uint8_t* dstFPtr = mem + waveAddr + dFSlot * strideBytes;
+        uint8_t* dstLPtr = mem + waveAddr + dLSlot * strideBytes;
+        uint8_t* echoPtr = mem + echoAddr;
+
+        int32_t gt    = (int32_t)readU32LE(mem + stAddr + 0u);
+        int32_t k     = (int32_t)readU32LE(mem + stAddr + 4u);
+        int32_t flags = (int32_t)readU32LE(mem + stAddr + 8u);
+        int32_t ph    = (int32_t)readU32LE(mem + stAddr + 12u);
+        int32_t s1    = (int32_t)readU32LE(mem + stAddr + 16u);
+        int32_t s2    = (int32_t)readU32LE(mem + stAddr + 20u);
+        int32_t outF  = (int32_t)readU32LE(mem + stAddr + 24u);
+        int32_t outL  = (int32_t)readU32LE(mem + stAddr + 28u);
+        bool needL    = (flags & 1) != 0;
+        bool bPatched = (flags & 2) != 0;
+        if (rng == 0) rng = 0x5A3C9E71;
+
+        constexpr int32_t kMidV = 32768;
+        constexpr int32_t kMaxV = 65535;
+        auto rdVco = [&](int32_t i) -> int32_t {
+          return (int32_t)readU32LE(mem + vcoAddr + (uint32_t)i * 4u);
+        };
+        auto rdVcf = [&](int32_t i) -> int32_t {
+          return (int32_t)readU32LE(mem + vcfAddr + (uint32_t)i * 4u);
+        };
+
+        for (int32_t s = 0; s < cnt; s++) {
+          int32_t inA = (int32_t)readU16LE(srcAPtr + (uint32_t)s * 2u);
+          int32_t inB = (int32_t)readU16LE(srcBPtr + (uint32_t)s * 2u);
+
+          switch (gt) {
+            case 1: // SIN
+            case 2: // TRI
+            case 3: // RAMP
+            case 4: { // PULS
+              int32_t sum = (gt == 4) ? (inA + kMidV + k) : (inA + inB + k);
+              if (sum < 0) sum = 0;
+              else if (sum > 196607) sum = 196607;
+              int32_t vIdx = sum >> 8;
+              int32_t d0 = rdVco(vIdx);
+              int32_t d1 = rdVco(vIdx + 1);
+              ph = (ph + d0 + (((d1 - d0) * (sum & 255)) >> 8)) & 0xFFFFFF;
+              if (gt == 1) {
+                outF = (int32_t)readU16LE(mem + sinAddr + (uint32_t)((ph >> 16) & 255) * 2u);
+                outL = ((ph & 0x800000) == 0) ? kMaxV : 0;
+              } else if (gt == 2) {
+                int32_t p16 = ph >> 8;
+                if (p16 < kMidV) { outF = p16 << 1; outL = kMaxV; }
+                else { outF = (kMaxV - p16) << 1; outL = 0; }
+              } else if (gt == 3) {
+                outF = ph >> 8;
+                outL = ((ph & 0x800000) != 0) ? kMaxV : 0;
+              } else {
+                int32_t pw = 3276 + ((inB * 58980) >> 16);
+                int32_t p16 = ph >> 8;
+                outF = (p16 < pw) ? kMaxV : 0;
+                outL = (p16 < 8192) ? kMaxV : 0;
+              }
+              break;
+            }
+            case 5: { // NOIS
+              int32_t rate = inB + k - kMidV;
+              if (rate < 0) rate = 0;
+              else if (rate > kMaxV) rate = kMaxV;
+              bool trig = false;
+              if (rate >= 63500) {
+                trig = true;
+              } else {
+                ph += rdVco((rate * 660) >> 16);
+                if (ph >= 0x1000000) { ph &= 0xFFFFFF; trig = true; }
+              }
+              if (trig) {
+                rng ^= (rng << 13);
+                rng ^= ((rng >> 17) & 0x7FFF);
+                rng ^= (rng << 5);
+                s1 = rng & 0xFFFF;
+                outL = (s1 > 58980) ? kMaxV : 0;
+              }
+              outF = s1;
+              break;
+            }
+            case 6: // VCF (2x oversampled Chamberlin resonant LPF)
+            case 7: { // BPF (2x oversampled Chamberlin resonant BPF)
+              int32_t x = (inA - kMidV) >> 1;
+              int32_t cv = (inB + k - kMidV) >> 8;
+              if (cv < 0) cv = 0;
+              else if (cv > 255) cv = 255;
+              int32_t f = rdVcf(cv);
+              int32_t q = (gt == 6) ? 13500 : 7200;
+              for (int h = 0; h < 2; h++) {
+                s1 += (f * s2) >> 15;
+                int32_t high = x - s1 - ((q * s2) >> 15);
+                s2 += (f * high) >> 15;
+              }
+              if (s2 > 32767) s2 = 32767;
+              else if (s2 < -32767) s2 = -32767;
+              if (s1 > 32767) s1 = 32767;
+              else if (s1 < -32767) s1 = -32767;
+              outF = kMidV + ((gt == 6) ? (s1 << 1) : (s2 << 1));
+              if (outF < 0) outF = 0;
+              else if (outF > kMaxV) outF = kMaxV;
+              outL = (outF > kMidV) ? kMaxV : 0;
+              break;
+            }
+            case 8: { // VCA
+              int32_t sig = inA - kMidV;
+              int32_t gain = inB + k - kMidV;
+              if (gain < 0) gain = 0;
+              else if (gain > kMaxV) gain = kMaxV;
+              outF = kMidV + ((sig * gain) >> 16);
+              if (outF < 0) outF = 0;
+              else if (outF > kMaxV) outF = kMaxV;
+              outL = (gain > kMidV && sig > 0) ? kMaxV : 0;
+              break;
+            }
+            case 9: { // RING (4-quadrant multiplier / ring modulator)
+              int32_t sigA = inA - kMidV;
+              int32_t sigB = (inB - kMidV) + ((k - kMidV) >> 1);
+              outF = kMidV + ((sigA * sigB) >> 15);
+              if (outF < 0) outF = 0;
+              else if (outF > kMaxV) outF = kMaxV;
+              outL = (outF > kMidV) ? kMaxV : 0;
+              break;
+            }
+            case 10: { // ENV
+              int32_t spdCv = (inA + k - kMidV) >> 8;
+              if (spdCv < 0) spdCv = 0;
+              else if (spdCv > 255) spdCv = 255;
+              int32_t rate = rdVcf(spdCv);
+              int32_t atkStep = 550 + (rate * 5);
+              int32_t decStep = 140 + rate;
+              if (inB > 34000) {
+                if (s2 == 0) s2 = 1;
+                if (s2 == 1) {
+                  s1 += atkStep;
+                  if (s1 >= 16776960) { s1 = 16776960; s2 = 2; }
+                } else if (s1 > 7549632) {
+                  s1 -= decStep;
+                  if (s1 < 7549632) s1 = 7549632;
+                }
+              } else {
+                s2 = 0;
+                if (s1 > 0) {
+                  s1 -= (decStep << 1);
+                  if (s1 < 0) s1 = 0;
+                }
+              }
+              outF = s1 >> 8;
+              outL = (s2 == 1) ? kMaxV : 0;
+              break;
+            }
+            case 11: { // SLEW
+              int32_t cv = (inB + k - kMidV) >> 8;
+              if (cv < 0) cv = 0;
+              else if (cv > 255) cv = 255;
+              int32_t maxD = 2 + (rdVcf(cv) >> 3);
+              outL = 0;
+              if (inA > s1 + maxD) { s1 += maxD; outL = kMaxV; }
+              else if (inA < s1 - maxD) { s1 -= maxD; outL = kMaxV; }
+              else { s1 = inA; }
+              outF = s1;
+              break;
+            }
+            case 12: { // HOLD
+              if (bPatched) {
+                if (k < kMidV) {
+                  int32_t curHi = (inB >= (24000 + (k >> 2))) ? 1 : 0;
+                  if (curHi != 0 && s2 == 0) s1 = inA;
+                  s2 = curHi;
+                  outL = (curHi == 0) ? kMaxV : 0;
+                } else {
+                  if (inB + (k - kMidV) >= 36000) { s1 = inA; outL = 0; }
+                  else { outL = kMaxV; }
+                }
+              } else {
+                ph += rdVco((k * 540) >> 16);
+                if (ph >= 0x1000000) {
+                  ph &= 0xFFFFFF;
+                  s1 = inA;
+                  outL = (outL == 0) ? kMaxV : 0;
+                }
+              }
+              outF = s1;
+              break;
+            }
+            case 13: { // ECHO
+              int32_t spd = inB + k - kMidV;
+              if (spd < 0) spd = 0;
+              else if (spd > kMaxV) spd = kMaxV;
+              int32_t div = 1 + ((kMaxV - spd) >> 11);
+              s2++;
+              if (s2 >= div) {
+                s2 = 0;
+                int32_t p = s1 & 511;
+                int32_t old = (int32_t)echoPtr[p] << 8;
+                outF = (inA + old) >> 1;
+                echoPtr[p] = (uint8_t)(outF >> 8);
+                p = (p + 1) & 511;
+                s1 = p;
+                outL = (p < 64) ? kMaxV : 0;
+              }
+              break;
+            }
+            case 14: { // SEQ (Bach Jesu 1V/oct)
+              int32_t spd = inB + k - kMidV;
+              if (spd < 0) spd = 0;
+              else if (spd > kMaxV) spd = kMaxV;
+              ph += rdVco((spd * 380) >> 16);
+              if (ph >= 0x1000000) {
+                ph &= 0xFFFFFF;
+                s1++;
+                if (s1 >= 72) s1 = 0;
+              }
+              if (s1 < 0 || s1 >= 72) s1 = 0;
+              int32_t noteV = (int32_t)readU16LE(mem + jesuAddr + (uint32_t)s1 * 2u);
+              outF = noteV + (inA - kMidV);
+              if (outF < 0) outF = 0;
+              else if (outF > kMaxV) outF = kMaxV;
+              outL = (ph < 0xD00000) ? kMaxV : 0;
+              break;
+            }
+            case 15: { // MIX
+              outF = inA + (((inB - kMidV) * (k - kMidV)) >> 14);
+              if (outF < 0) outF = 0;
+              else if (outF > kMaxV) outF = kMaxV;
+              outL = (inA > inB) ? kMaxV : 0;
+              break;
+            }
+            default:
+              break;
+          }
+
+          writeU16LE(dstFPtr + (uint32_t)s * 2u, (uint16_t)outF);
+          if (needL) {
+            writeU16LE(dstLPtr + (uint32_t)s * 2u, (uint16_t)outL);
+          }
+        }
+
+        writeU32LE(mem + stAddr + 12u, (uint32_t)ph);
+        writeU32LE(mem + stAddr + 16u, (uint32_t)s1);
+        writeU32LE(mem + stAddr + 20u, (uint32_t)s2);
+        writeU32LE(mem + stAddr + 24u, (uint32_t)outF);
+        writeU32LE(mem + stAddr + 28u, (uint32_t)outL);
+        writeU32LE(mem + tabAddr + 20u, (uint32_t)rng);
+        return true;
+      }
       default:
         setErr("Unknown syscall");
         return false;
@@ -1488,7 +1784,7 @@ uint32_t lakatosCityHash32(const void* buf, size_t len) {
   return h;
 }
 
-bool lakatosRunLCodeApp(const LakatosAppHeader& hdr, const uint8_t* payload,
+bool __attribute__((optimize("O2"))) lakatosRunLCodeApp(const LakatosAppHeader& hdr, const uint8_t* payload,
                         size_t payloadLen, int* outExitCode, String* outErrMsg) {
   if (!payload || payloadLen < 24) {
     if (outErrMsg) *outErrMsg = "Truncated LCOD module";
